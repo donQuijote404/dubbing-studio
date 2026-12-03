@@ -109,6 +109,25 @@ def load_font(name, px):
     return font
 
 
+def load_cjk_font(px):
+    """Font chữ Hán cho khung xem trước (Windows: YaHei, macOS: PingFang/Hiragino/STHeiti, Linux: Noto CJK)."""
+    px = max(6, int(px))
+    key = ("__cjk__", px)
+    if key in _FONTS:
+        return _FONTS[key]
+    windir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    for c in (os.path.join(windir, "msyh.ttc"), "msyh.ttc", os.path.join(windir, "simhei.ttf"),
+              "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc",
+              "/System/Library/Fonts/STHeiti Medium.ttc", "/System/Library/Fonts/STHeiti Light.ttc",
+              "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "NotoSansCJK-Regular.ttc"):
+        try:
+            _FONTS[key] = ImageFont.truetype(c, px)
+            return _FONTS[key]
+        except Exception:  # noqa
+            continue
+    return load_font("Arial", px)
+
+
 def play_file(p):
     if os.name == "nt":
         import winsound
@@ -202,6 +221,7 @@ class App(ctk.CTk):
             "sub_style": tk.StringVar(value=SUB_BOX), "box_opacity": tk.DoubleVar(value=0.8),
             "font": tk.StringVar(value="Arial"), "size": tk.DoubleVar(value=5.5),
             "color": tk.StringVar(value="#FFFFFF"),
+            "bilingual": tk.BooleanVar(value=False), "sub_full": tk.BooleanVar(value=True),
         }
 
     # ------------------------------------------------------------------ khối giao diện dùng chung
@@ -437,9 +457,20 @@ class App(ctk.CTk):
                           command=lambda h=hexc: v["color"].set(h)).pack(side="left", padx=(0, 4))
         self._row(b, "Màu chữ", cf)
 
+        b = self._section(pg, "Song ngữ", "Giữ nguyên phụ đề cũ trên video, chỉ thêm phụ đề dịch ngay phía trên nó.")
+        self._full(b, ctk.CTkSwitch(b, text="Phụ đề song ngữ (giữ phụ đề cũ)", variable=v["bilingual"], onvalue=True,
+                                    offvalue=False, font=self.f_bold))
+        self._hint(b, "Khung cam = vị trí phụ đề cũ (vẽ ôm sát hoặc bấm ✨ Tự dò). Phụ đề cũ KHÔNG bị làm mờ/phủ tối; "
+                      "vùng che thêm (đỏ) vẫn làm mờ như thường.")
+        self._full(b, ctk.CTkCheckBox(b, text="Phụ đề dịch đủ nghĩa (không rút gọn\nnhư lời lồng tiếng)",
+                                      variable=v["sub_full"], onvalue=True, offvalue=False), pady=(8, 0))
+        self._hint(b, "Lời lồng tiếng phải rút gọn cho kịp thời gian; phụ đề thì giữ đủ nghĩa. Sửa ở cột “Phụ đề” "
+                      "trong bảng câu.")
+
         b = self._section(pg, "Che chữ cũ",
                           "Vẽ vùng trên khung xem trước bên phải. Vùng phụ đề (cam) và vùng che thêm (đỏ) đều bị làm mờ.")
         self._full(b, ctk.CTkSwitch(b, text="Làm mờ chữ cũ", variable=v["do_blur"], onvalue=True, offvalue=False))
+        self.lbl_blur_note = self._hint(b, "")
         self._slider(b, "Độ mờ", v["blur"], 8, 60, lambda x: f"{float(x):.0f}", 52)
         self._slider(b, "Phủ tối vùng phụ đề", v["cover"], 0, 0.9, pct, 18)
 
@@ -538,7 +569,8 @@ class App(ctk.CTk):
         self.seg_frame.pack(fill="both", expand=True)
         self.seg_frame.grid_columnconfigure(3, weight=1)
         self.seg_frame.grid_columnconfigure(4, weight=2)
-        self.seg_frame.grid_columnconfigure(5, weight=0)
+        self.seg_frame.grid_columnconfigure(5, weight=2)
+        self.seg_frame.grid_columnconfigure(6, weight=0)
         self.log_box = ctk.CTkTextbox(self.btabs.tab(BT_LOG), font=ctk.CTkFont(family="Consolas", size=12))
         self.log_box.pack(fill="both", expand=True)
         self._fill_segs()
@@ -593,7 +625,8 @@ class App(ctk.CTk):
         if self._save_job:
             self.after_cancel(self._save_job)
         self._save_job = self.after(600, self._save_cfg)
-        if key in ("do_blur", "do_sub", "blur", "cover", "sub_style", "box_opacity", "font", "size", "color"):
+        if key in ("do_blur", "do_sub", "blur", "cover", "sub_style", "box_opacity", "font", "size", "color",
+                   "bilingual", "sub_full"):
             self._schedule_preview()
         self._update_hints()
 
@@ -645,6 +678,12 @@ class App(ctk.CTk):
             (self.card_one if mode == VOICE_ONE else self.card_multi).pack(fill="x", pady=(0, 10))
 
         self.sl_box.configure(state="normal" if v["sub_style"].get() == SUB_BOX else "disabled")
+        bi = bool(v["bilingual"].get())
+        self.lbl_blur_note.configure(text="Đang bật song ngữ: phụ đề cũ được giữ nguyên, chỉ làm mờ vùng che thêm (đỏ)."
+                                     if bi else "", text_color=("#1d4ed8", "#60a5fa"))
+        if bi != getattr(self, "_shown_bi", None):
+            self._shown_bi = bi
+            self.redraw()
         self.lbl_style_note.configure(
             text="Đang dùng Edge: phong cách được mô phỏng bằng tốc độ/âm lượng/cao độ (giận → nhanh, to; thì thầm → "
                  "nhỏ, chậm; buồn → chậm, trầm…). <short pause>/<long pause> thành khoảng lặng; tiếng cười, thở dài bị bỏ."
@@ -766,18 +805,25 @@ class App(ctk.CTk):
         self.tkimg = ImageTk.PhotoImage(img)
         self.redraw()
 
+    def _sub_of(self, i):
+        """Chữ phụ đề câu i theo bảng đang sửa: cột Phụ đề (đủ nghĩa) hoặc cột Lời lồng tiếng."""
+        s = self.segs[i]
+        if i < len(self.entries):
+            ent, full, _, _ = self.entries[i]
+            txt = (full.get().strip() if self.vars["sub_full"].get() else "") or ent.get().strip()
+        else:
+            txt = core.sub_text(s, bool(self.vars["sub_full"].get()))
+        return core.strip_tags(txt or s.text)
+
     def _current_text(self):
-        """Câu đang hiển thị ở thời điểm xem trước (theo bản dịch đang sửa), không có thì dùng câu mẫu."""
+        """(phụ đề, câu gốc) đang hiển thị ở thời điểm xem trước; không có câu nào thì dùng câu mẫu."""
         if self.info and self.segs:
             t = self.info["dur"] * self.slider_t.get()
             for i, s in enumerate(self.segs):
                 if s.start <= t <= s.end:
-                    txt = self.entries[i][0].get().strip() if i < len(self.entries) else s.trans
-                    return core.strip_tags(txt or s.text)
-            first = next((s.trans for s in self.segs if s.trans), "")
-            if first:
-                return core.strip_tags(first)
-        return "Phụ đề mẫu hiển thị như thế này"
+                    return self._sub_of(i), s.text.strip()
+            return self._sub_of(0), self.segs[0].text.strip()
+        return "Phụ đề mẫu hiển thị như thế này", "这是原文字幕示例"
 
     def _apply_fx(self, img):
         """Mô phỏng gần đúng kết quả ffmpeg: làm mờ, phủ tối, phụ đề mới."""
@@ -790,11 +836,12 @@ class App(ctk.CTk):
             return (max(0, int(x * s)), max(0, int(y * s)), min(dw, int((x + w) * s)), min(dh, int((y + h) * s)))
         if v["do_blur"]:
             rad = max(1.0, float(v["blur"]) * s)
-            for r in ([self.sub_region] if self.sub_region else []) + self.extra_regions:
+            bi = bool(v["bilingual"])
+            for r in ([self.sub_region] if self.sub_region and not bi else []) + self.extra_regions:
                 box = sc(r)
                 if box[2] - box[0] > 2 and box[3] - box[1] > 2:
                     img.paste(img.crop(box).filter(ImageFilter.GaussianBlur(rad)), box[:2])
-            if float(v["cover"]) > 0 and self.sub_region:
+            if float(v["cover"]) > 0 and self.sub_region and not bi:
                 img = img.convert("RGBA")
                 ov = Image.new("RGBA", img.size, (0, 0, 0, 0))
                 ImageDraw.Draw(ov).rectangle(sc(self.sub_region), fill=(0, 0, 0, int(255 * float(v["cover"]))))
@@ -805,22 +852,27 @@ class App(ctk.CTk):
             d = ImageDraw.Draw(ov)
             x, y, w, h = self.sub_region
             size = max(8, int(self.info["h"] * float(v["size"]) / 100))
-            text = self._current_text()
-            est = len(text) * size * 0.52            # cùng công thức co chữ với make_ass
-            fs = max(int(size * 0.68), int(size * w * 0.96 / est)) if est > w * 0.96 else size
+            text, _ = self._current_text()
+            fs = core.fit_font(text, size, w)
             font = load_font(v["font"].strip() or "Arial", fs * s * ASS_FONT_EM)
-            cx, cy = (x + w / 2) * s, (y + h / 2) * s
             try:
                 col = ImageColor.getrgb(v["color"].strip())[:3]
             except Exception:  # noqa
                 col = (255, 255, 255)
-            if v["sub_style"] == SUB_BOX:
-                pad = max(3, round(size / 5)) * s
-                l, t, r, b = d.textbbox((cx, cy), text, font=font, anchor="mm")
-                d.rectangle((l - pad, t - pad, r + pad, b + pad), fill=(0, 0, 0, int(255 * float(v["box_opacity"]))))
-                d.text((cx, cy), text, font=font, fill=col + (255,), anchor="mm")
+            box = v["sub_style"] == SUB_BOX
+            pad = max(3, round(size / 5)) * s
+            cx = (x + w / 2) * s
+            if v["bilingual"]:          # giống make_ass: mép dưới phụ đề dịch nằm ngay trên phụ đề cũ
+                bottom = max(fs, y - max(4, round(size * 0.25)) - (max(3, round(size / 5)) if box else 0)) * s
+                anchor, pos = "md", (cx, bottom)
             else:
-                d.text((cx, cy), text, font=font, fill=col + (255,), anchor="mm",
+                anchor, pos = "mm", (cx, (y + h / 2) * s)
+            if box:
+                l, t, r, b = d.textbbox(pos, text, font=font, anchor=anchor)
+                d.rectangle((l - pad, t - pad, r + pad, b + pad), fill=(0, 0, 0, int(255 * float(v["box_opacity"]))))
+                d.text(pos, text, font=font, fill=col + (255,), anchor=anchor)
+            else:
+                d.text(pos, text, font=font, fill=col + (255,), anchor=anchor,
                        stroke_width=max(1, round(max(2, round(size / 9)) * s)), stroke_fill=(0, 0, 0, 255))
             img = Image.alpha_composite(img, ov)
         return img.convert("RGB")
@@ -845,7 +897,8 @@ class App(ctk.CTk):
                 c.create_text(x0 + 3, y0 - 2 if above else y0 + 2, text=label, fill=color,
                               anchor="sw" if above else "nw", font=("", 10, "bold"))
         if self.sub_region:
-            rect(self.sub_region, ORANGE, "Phụ đề mới")
+            rect(self.sub_region, ORANGE, "Phụ đề cũ (giữ nguyên) — phụ đề dịch ở trên" if self.vars["bilingual"].get()
+                 else "Phụ đề mới")
         for i, r in enumerate(self.extra_regions, 1):
             rect(r, RED, f"Che {i}")
         if self.draft:
@@ -914,7 +967,8 @@ class App(ctk.CTk):
             d["g"][s.gender] += 1
             d["n"] += 1
             if not d["sample"]:
-                d["sample"] = (self.entries[i][0].get().strip() if i < len(self.entries) else "") or s.trans or s.text
+                d["sample"] = core.strip_tags((self.entries[i][0].get().strip() if i < len(self.entries) else "")
+                                              or s.trans or s.text)
         return dict(sorted(info.items(), key=lambda kv: -kv[1]["n"]))
 
     def _voices_file(self):
@@ -1106,14 +1160,16 @@ class App(ctk.CTk):
     def step2(self):
         if not self.segs or not self._check_ready():
             return
-        for ent, emo, s in self.entries:
+        for ent, full, emo, s in self.entries:
             s.trans = ent.get().strip() or s.text
+            s.full = full.get().strip()
             s.emotion = emo.get().strip()
         v = self._snapshot()
         if not self.sub_region:
             self.reset_sub_region(redraw=False)
         sub_region, extras = self.sub_region, list(self.extra_regions)
         vm = self._resolve_voice_map(v)
+        bi = bool(v["bilingual"])
         vm_desc = ", ".join(f"{k}→{self._voice_label(x)}" for k, x in vm.items())
         self._busy(True)
         self.btabs.set(BT_LOG)
@@ -1141,12 +1197,12 @@ class App(ctk.CTk):
                 core.make_ass(segs, self.info["w"], self.info["h"], sub_region, v["font"], v["size"],
                               v["color"], os.path.join(self.workdir, "subs.ass"),
                               style="box" if v["sub_style"] == SUB_BOX else "outline",
-                              box_opacity=float(v["box_opacity"]))
-                core.write_srt(segs, f"{base}_dub_{code}.srt")
+                              box_opacity=float(v["box_opacity"]), bilingual=bi, sub_full=bool(v["sub_full"]))
+                core.write_srt(segs, f"{base}_dub_{code}.srt", sub_full=bool(v["sub_full"]))
                 core.render_video(self.video, out, self.info, self.workdir, ctl,
-                                  blur_regions=[sub_region] + extras, sub_region=sub_region,
+                                  blur_regions=([] if bi else [sub_region]) + extras, sub_region=sub_region,
                                   ass_name="subs.ass", do_blur=v["do_blur"], do_sub=v["do_sub"],
-                                  dub_wav=dub, blur_sigma=int(v["blur"]), cover=float(v["cover"]),
+                                  dub_wav=dub, blur_sigma=int(v["blur"]), cover=0.0 if bi else float(v["cover"]),
                                   orig_vol=float(v["orig_gap_vol"]))
                 ctl.progress(1.0, "Hoàn tất ✔")
                 ctl.log(f"✔ Xong: {out}")
@@ -1195,10 +1251,10 @@ class App(ctk.CTk):
         if not self.segs:
             ctk.CTkLabel(self.seg_frame, text="Chưa có câu nào. Chọn video rồi bấm ① — lời thoại gốc và bản dịch sẽ hiện ở đây;\n"
                                               "sửa bản dịch trực tiếp ở cột bên phải trước khi bấm ②.",
-                         text_color=MUTED, justify="left").grid(row=0, column=0, columnspan=6, sticky="w", padx=8, pady=16)
+                         text_color=MUTED, justify="left").grid(row=0, column=0, columnspan=7, sticky="w", padx=8, pady=16)
             return
-        for c, t in enumerate(("#", "Thời gian", "Người nói", "Câu gốc", f"Bản dịch ({len(self.segs)} câu)",
-                               "Cách đọc (EN)")):
+        for c, t in enumerate(("#", "Thời gian", "Người nói", "Câu gốc", f"Lời lồng ({len(self.segs)} câu)",
+                               "Phụ đề", "Cách đọc")):
             ctk.CTkLabel(self.seg_frame, text=t, font=self.f_bold, text_color=MUTED, anchor="w").grid(
                 row=0, column=c, sticky="w", padx=4, pady=(0, 4))
         for i, s in enumerate(self.segs, 1):
@@ -1207,16 +1263,20 @@ class App(ctk.CTk):
             ctk.CTkLabel(self.seg_frame, text=f"{mmss(s.start)} → {mmss(s.end)}", font=self.f_small,
                          anchor="w").grid(row=i, column=1, sticky="w", padx=4)
             ctk.CTkLabel(self.seg_frame, text=f"{s.speaker} {g}", anchor="w").grid(row=i, column=2, sticky="w", padx=4)
-            ctk.CTkLabel(self.seg_frame, text=s.text, wraplength=220, anchor="w", justify="left",
+            ctk.CTkLabel(self.seg_frame, text=s.text, wraplength=180, anchor="w", justify="left",
                          text_color=MUTED).grid(row=i, column=3, sticky="w", padx=4)
             ent = ctk.CTkEntry(self.seg_frame)
             ent.insert(0, s.trans)
             ent.grid(row=i, column=4, sticky="ew", padx=4, pady=2)
-            emo = ctk.CTkEntry(self.seg_frame, width=120, placeholder_text="bình thường")
+            full = ctk.CTkEntry(self.seg_frame)
+            full.insert(0, core.strip_tags(s.full or s.trans))
+            full.grid(row=i, column=5, sticky="ew", padx=4, pady=2)
+            full.bind("<KeyRelease>", self._schedule_preview)
+            emo = ctk.CTkEntry(self.seg_frame, width=110, placeholder_text="bình thường")
             if s.emotion:
                 emo.insert(0, s.emotion)
-            emo.grid(row=i, column=5, sticky="ew", padx=4, pady=2)
-            self.entries.append((ent, emo, s))
+            emo.grid(row=i, column=6, sticky="ew", padx=4, pady=2)
+            self.entries.append((ent, full, emo, s))
 
     def _poll(self):
         try:

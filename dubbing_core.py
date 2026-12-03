@@ -335,7 +335,8 @@ class Seg:
     speaker: str = "S1"
     gender: str = "male"
     emotion: str = ""
-    trans: str = ""
+    trans: str = ""          # lời lồng tiếng (có thể đã rút gọn cho vừa thời gian, có tag <sigh>...)
+    full: str = ""           # bản dịch đủ nghĩa trước khi rút gọn - dùng cho phụ đề
 
 
 # --------------------------------------------------------------------------- ffmpeg
@@ -1168,7 +1169,9 @@ Translate these lines:
     if careful and n:
         review_translation(gem, segs, src_lang, tgt_name, genre_guide, ctx_block, ctl, workdir, who=who)
 
-    # ---- bước 3: rút gọn câu quá dài
+    # ---- bước 3: rút gọn câu quá dài (chỉ cho lời lồng tiếng; phụ đề giữ bản đủ nghĩa)
+    for s in segs:
+        s.full = s.trans
     fit_lengths(gem, segs, tgt_name, cps, max_speed, ctx_block, ctl, workdir)
 
     # ---- bước 4: đạo diễn lồng tiếng (cách đọc + tag âm thanh cho Gemini TTS)
@@ -1537,8 +1540,42 @@ def _ass_color(hexc):
     return f"&H00{h[4:6]}{h[2:4]}{h[0:2]}".upper().replace("&H", "&H")
 
 
-def make_ass(segs, W, H, region, font, size_pct, color, out_path, style="box", box_opacity=0.8):
-    """style="box": chữ trên nền hộp đen (BorderStyle 3, độ đậm = box_opacity); "outline": chữ viền đen."""
+def _ass_c(hexc):
+    h = (hexc or "#FFFFFF").lstrip("#")
+    return f"&H{h[4:6]}{h[2:4]}{h[0:2]}&".upper()
+
+
+def _is_cjk(ch):
+    return ord(ch) >= 0x2E80
+
+
+def _text_width(t, size):
+    """Ước lượng bề rộng chữ: chữ Hán/Nhật/Hàn ~1 em, chữ Latin ~0.52 em."""
+    return sum(1.0 if _is_cjk(c) else 0.52 for c in t) * size
+
+
+def fit_font(t, size, w):
+    """Cỡ chữ để câu vừa 1 dòng trong bề rộng w (co tối đa còn 68%)."""
+    est = _text_width(t, size)
+    return max(int(size * 0.68), int(size * w * 0.96 / est)) if est > w * 0.96 else size
+
+
+CJK_FONT = "Microsoft YaHei" if os.name == "nt" else ("PingFang SC" if sys.platform == "darwin" else "Noto Sans CJK SC")
+
+
+def sub_text(s, full=True):
+    """Chữ phụ đề của 1 câu: bản dịch đủ nghĩa (nếu có) hoặc lời lồng tiếng, luôn bỏ tag <sigh>..."""
+    return strip_tags((s.full if full and s.full else s.trans) or s.text)
+
+
+def _clean_ass(t):
+    return (t or "").replace("{", "(").replace("}", ")").replace("\n", " ").replace("\\", "/").strip()
+
+
+def make_ass(segs, W, H, region, font, size_pct, color, out_path, style="box", box_opacity=0.8,
+             bilingual=False, sub_full=True):
+    """style="box": chữ trên nền hộp đen (BorderStyle 3, độ đậm = box_opacity); "outline": chữ viền đen.
+    bilingual: giữ nguyên phụ đề cũ trên video (region = vị trí phụ đề cũ), phụ đề dịch đặt ngay PHÍA TRÊN nó."""
     x, y, w, h = region
     size = max(8, int(H * size_pct / 100))
     if style == "box":
@@ -1561,22 +1598,26 @@ def make_ass(segs, W, H, region, font, size_pct, color, out_path, style="box", b
         "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text",
     ]
     for s in segs:
-        t = strip_tags(s.trans or s.text).replace("{", "(").replace("}", ")").replace("\n", " ")
-        est = len(t) * size * 0.52                         # ước lượng bề rộng chữ; quá dài thì co chữ cho vừa 1 dòng
-        fs = f"\\fs{max(int(size * 0.68), int(size * w * 0.96 / est))}" if est > w * 0.96 else ""
-        lines.append(f"Dialogue: 0,{_ass_time(s.start)},{_ass_time(s.end)},Default,,0,0,0,,"
-                     f"{{\\pos({cx},{cy}){fs}}}{t}")
+        t = _clean_ass(sub_text(s, sub_full))
+        fs_t = fit_font(t, size, w)
+        if bilingual:      # mép dưới phụ đề dịch nằm ngay trên mép trên phụ đề cũ
+            bottom = max(fs_t, y - max(4, round(size * 0.25)) - (outline if style == "box" else 0))
+            body = f"{{\\an2\\pos({cx},{bottom})\\fs{fs_t}}}{t}"
+        else:
+            body = f"{{\\pos({cx},{cy})\\fs{fs_t}}}{t}"
+        lines.append(f"Dialogue: 0,{_ass_time(s.start)},{_ass_time(s.end)},Default,,0,0,0,,{body}")
     with open(out_path, "w", encoding="utf-8-sig") as f:
         f.write("\n".join(lines) + "\n")
 
 
-def write_srt(segs, path):
+def write_srt(segs, path, sub_full=True):
     def ts(t):
         ms = int(round(t * 1000))
         return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
     with open(path, "w", encoding="utf-8") as f:
         for i, s in enumerate(segs, 1):
-            f.write(f"{i}\n{ts(s.start)} --> {ts(s.end)}\n{strip_tags(s.trans or s.text)}\n\n")
+            t = sub_text(s, sub_full)
+            f.write(f"{i}\n{ts(s.start)} --> {ts(s.end)}\n{t}\n\n")
 
 
 def _even_box(r, W, H):
