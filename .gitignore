@@ -1,0 +1,14 @@
+# Chứa Gemini API key - KHÔNG commit
+config.json
+
+# Môi trường / cache
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Bản sao lưu và file sinh ra khi chạy
+_backup_*/
+*_dub_work/
+*_dub_*.mp4
+*_dub_*.srt

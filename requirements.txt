@@ -1,0 +1,5 @@
+customtkinter
+google-genai>=2.25.0
+pillow
+numpy
+edge-tts
