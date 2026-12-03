@@ -3,6 +3,7 @@ config.json
 
 # Môi trường / cache
 .venv/
+.venv-mac/
 __pycache__/
 *.pyc
 .DS_Store

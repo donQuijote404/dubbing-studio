@@ -115,6 +115,20 @@ def classify_error(msg):
     return out
 
 
+_NET_WORDS = ("connect", "connection", "timed out", "timeout", "disconnected", "eof occurred", "unexpected_eof",
+              "ssl", "reset by peer", "broken pipe", "temporarily unavailable", "unavailable", "deadline", "remoteprotocol",
+              "network", "socket", "getaddrinfo", "nodename", "name resolution", "server error", " 500", " 502", " 503",
+              " 504", "internal error", "overloaded", "incomplete")
+
+
+def is_network_error(e):
+    """Lỗi kết nối/mạng/máy chủ tạm thời - thử lại (với kết nối mới) là có thể khỏi."""
+    name = type(e).__name__.lower()
+    low = str(e).lower()
+    return any(k in name for k in ("connect", "timeout", "network", "protocol", "ssl", "socket")) or \
+        any(k in low for k in _NET_WORDS)
+
+
 class Limiter:
     """Giãn cách các request tới cùng một model (dùng chung cho mọi luồng)."""
 
@@ -185,6 +199,8 @@ EDGE_VOICES = {
 }
 
 
+EDGE_PITCH = [0, -10, 8, -5, 12, -14, 4, -8]   # giọng thứ k trong VOICES_F/VOICES_M = giọng Edge đổi cao độ (Hz)
+
 _edge_tried = False
 
 
@@ -210,24 +226,91 @@ def edge_available():
         return False
 
 
-def edge_tts_pcm(text, voice, lang_name):
+# Edge không hiểu mô tả phong cách -> mô phỏng bằng tốc độ (%), âm lượng (%), cao độ (Hz). Từ khoá tiếng Anh như style Gemini.
+EDGE_STYLE_RULES = [
+    (("whisper",), -10, -45, -4),
+    (("quiet", "soft", "gentle", "tender"), -5, -20, -2),
+    (("sad", "crying", "sob", "depressed", "heartbroken", "grief"), -15, -15, -6),
+    (("tired", "exhausted", "sleepy", "weak", "weary"), -15, -10, -5),
+    (("calm", "storytelling", "narrat", "warm", "relaxed", "steady", "serious"), -5, 0, -2),
+    (("slow",), -18, 0, 0),
+    (("angry", "furious", "rage", "shout", "yell", "scream"), 10, 30, 4),
+    (("threat", "cold", "menac", "sinister"), -10, 0, -8),
+    (("dramatic", "intense"), -5, 10, -3),
+    (("excited", "cheerful", "happy", "joyful", "energetic", "upbeat", "enthusiastic"), 10, 10, 8),
+    (("panic", "scared", "afraid", "nervous", "anxious", "urgent", "out of breath", "breathless"), 15, 5, 6),
+    (("rapid", "fast", "quick", "hurried"), 20, 0, 0),
+    (("casual", "friendly"), 3, 0, 2),
+    (("sarcastic", "mocking", "teasing"), -5, 0, 3),
+    (("surprised", "shocked", "amazed"), 5, 10, 8),
+    (("loud",), 0, 30, 2),
+]
+
+
+def edge_prosody(style):
+    """style tiếng Anh (vd 'angry tone, speaking rapidly') -> (rate %, volume %, pitch Hz) cho Edge TTS."""
+    low = (style or "").lower()
+    rate = vol = pitch = 0
+    for words, r, v, p in EDGE_STYLE_RULES:
+        if any(w in low for w in words):
+            rate, vol, pitch = rate + r, vol + v, pitch + p
+    return max(-35, min(45, rate)), max(-60, min(50, vol)), max(-20, min(20, pitch))
+
+
+_PAUSE_RE = re.compile(r"<\s*(short|long)\s+pause\s*>", re.I)
+
+
+def edge_tts_pcm(text, voice, lang_name, style=""):
+    """Đọc bằng Edge: phong cách -> tốc độ/âm lượng/cao độ; <short pause>/<long pause> -> khoảng lặng; tag khác bị bỏ."""
+    pieces, last = [], 0
+    for m in _PAUSE_RE.finditer(text or ""):
+        pieces += [text[last:m.start()], 0.35 if m.group(1).lower() == "short" else 0.8]
+        last = m.end()
+    pieces.append((text or "")[last:])
+    out = bytearray()
+    for p in pieces:
+        if isinstance(p, float):
+            out += bytes(int(SR * p) * 2)
+        else:
+            t = strip_tags(p)
+            if re.search(r"\w", t):
+                seg = _edge_one(t, voice, lang_name, style)
+                if len(pieces) > 1:          # có khoảng lặng chèn thêm -> bỏ đoạn im lặng Edge tự thêm ở 2 đầu
+                    seg = trim_silence(np.frombuffer(seg, np.int16), pad=0.08).tobytes()
+                out += seg
+    if not out:
+        raise RuntimeError("Edge TTS không trả về audio")
+    return bytes(out)
+
+
+def _edge_one(text, voice, lang_name, style=""):
     import edge_tts
     f, m = EDGE_VOICES.get(lang_name, EDGE_VOICES["English"])
     name = f if voice in VOICES_F else m
     # Edge chỉ có 1 giọng nữ + 1 giọng nam mỗi ngôn ngữ -> đổi cao độ theo từng nhân vật để nghe khác nhau
     pool = VOICES_F if voice in VOICES_F else VOICES_M
     k = pool.index(voice) if voice in pool else 0
-    pitch = [0, -10, 8, -5, 12, -14, 4, -8][k % 8]
+    rate, vol, dp = edge_prosody(style)
+    pitch = EDGE_PITCH[k % len(EDGE_PITCH)] + dp
 
     async def go():
         buf = bytearray()
-        async for ch in edge_tts.Communicate(text, name, pitch=f"{pitch:+d}Hz").stream():
+        async for ch in edge_tts.Communicate(text, name, rate=f"{rate:+d}%", volume=f"{vol:+d}%",
+                                             pitch=f"{pitch:+d}Hz").stream():
             if ch["type"] == "audio":
                 buf += ch["data"]
         return bytes(buf)
-    mp3 = asyncio.run(go())
+    mp3, last = b"", None
+    for attempt in range(4):              # dịch vụ Edge hay đóng kết nối ngẫu nhiên -> thử lại ngay vài lần
+        try:
+            mp3 = asyncio.run(go())
+            if mp3:
+                break
+        except Exception as e:  # noqa
+            last = e
+        time.sleep(1.5 * (attempt + 1))
     if not mp3:
-        raise RuntimeError("Edge TTS không trả về audio")
+        raise RuntimeError(f"Edge TTS không trả về audio ({type(last).__name__ if last else 'rỗng'})")
     return run(["ffmpeg", "-v", "error", "-i", "-", "-f", "s16le", "-ar", str(SR), "-ac", "1", "-"], input=mp3)
 
 
@@ -264,11 +347,25 @@ def run(cmd, input=None, cwd=None):
 
 
 def probe(path):
-    out = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
-               "-show_entries", "stream=width,height:format=duration", "-of", "json", path])
+    try:
+        out = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                   "-show_entries", "stream=width,height:format=duration", "-of", "json", path])
+    except FileNotFoundError:          # không có ffprobe (vd ffmpeg từ imageio-ffmpeg) -> đọc thông tin qua "ffmpeg -i"
+        return _probe_ffmpeg(path)
     j = json.loads(out)
     s = j["streams"][0]
     return {"w": int(s["width"]), "h": int(s["height"]), "dur": float(j["format"]["duration"])}
+
+
+def _probe_ffmpeg(path):
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-i", path], capture_output=True, creationflags=NO_WINDOW)
+    err = p.stderr.decode(errors="ignore")
+    d = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", err)
+    v = re.search(r"Stream #[^\n]*Video:[^\n]*?(\d{2,5})x(\d{2,5})", err)
+    if not (d and v):
+        raise RuntimeError("Không đọc được thông tin video:\n" + err[-800:])
+    dur = int(d.group(1)) * 3600 + int(d.group(2)) * 60 + float(d.group(3))
+    return {"w": int(v.group(1)), "h": int(v.group(2)), "dur": dur}
 
 
 def grab_frame(path, t, out_png):
@@ -315,8 +412,9 @@ class Gemini:
         from google import genai
         from google.genai import types
         self.types = types
-        self.client = genai.Client(api_key=api_key)
+        self._genai = genai
         self.api_key = api_key
+        self.client = self._make_client()
         try:
             from importlib.metadata import version
             sdk = version("google-genai")
@@ -340,6 +438,22 @@ class Gemini:
                 self.tts_chain.append(m)
         self.use_edge = use_edge
         self.ctl = ctl
+
+    HTTP_TIMEOUT_MS = 300_000     # mỗi request tối đa 5 phút, quá thì coi là lỗi mạng và thử lại
+
+    def _make_client(self):
+        try:
+            return self._genai.Client(api_key=self.api_key,
+                                      http_options=self.types.HttpOptions(timeout=self.HTTP_TIMEOUT_MS))
+        except Exception:  # noqa  (SDK cũ không có HttpOptions/timeout)
+            return self._genai.Client(api_key=self.api_key)
+
+    def _reset_client(self):
+        """Sau lỗi kết nối: bỏ kết nối cũ (có thể đã hỏng) và tạo client mới."""
+        try:
+            self.client = self._make_client()
+        except Exception:  # noqa
+            pass
 
     @classmethod
     def limiter(cls, key):
@@ -397,17 +511,26 @@ class Gemini:
                                  + f" -> chờ {wait:.0f}s")
                     continue
                 attempt += 1
-                if attempt >= tries:
+                net = is_network_error(e)
+                limit = tries + 5 if net else tries      # mạng chập chờn: kiên nhẫn hơn (~4 phút)
+                if attempt >= limit:
                     raise
-                wait = min(60.0, 4 * 2 ** (attempt - 1)) + random.uniform(0, 2)
-                self.ctl.log(f"   ! {msg[:140]} -> thử lại sau {wait:.0f}s")
+                if net:
+                    self._reset_client()
+                    wait = min(30.0, 3 * 2 ** (attempt - 1)) + random.uniform(0, 2)
+                    self.ctl.log(f"   ! Lỗi kết nối ({type(e).__name__}: {msg[:90]}) -> kết nối lại, "
+                                 f"thử lại sau {wait:.0f}s ({attempt}/{limit - 1})")
+                else:
+                    wait = min(60.0, 4 * 2 ** (attempt - 1)) + random.uniform(0, 2)
+                    self.ctl.log(f"   ! {msg[:140]} -> thử lại sau {wait:.0f}s")
                 sleep_cancelable(self.ctl, wait)
 
     def upload(self, path):
         f = self._retry(lambda: self.client.files.upload(file=path), key="files")
+        name = f.name
         while True:
             self.ctl.check()
-            f = self.client.files.get(name=f.name)
+            f = self._retry(lambda: self.client.files.get(name=name), key="files")
             state = getattr(f.state, "name", str(f.state))
             if state == "ACTIVE":
                 return f
@@ -457,12 +580,12 @@ class Gemini:
                 raise
         raise QuotaExhausted("Mọi model text đều hết hạn mức/không dùng được (" + "; ".join(tried) + ")", 3600) from last
 
-    def _edge(self, text, voice, lang_name, tries=4):
+    def _edge(self, text, voice, lang_name, tries=4, style=""):
         last = None
         for i in range(tries):
             self.ctl.check()
             try:
-                return edge_tts_pcm(strip_tags(text), voice, lang_name)
+                return edge_tts_pcm(text, voice, lang_name, style)
             except Cancelled:
                 raise
             except Exception as e:  # noqa
@@ -480,7 +603,7 @@ class Gemini:
             if model.lower() in ("edge", "edge-tts"):      # đặt 'edge' trong ô Model TTS = dùng thẳng giọng Edge miễn phí
                 if not edge_available():
                     raise RuntimeError("Chưa cài edge-tts: chạy  pip install edge-tts")
-                return self._edge(text, voice, lang_name)
+                return self._edge(text, voice, lang_name, style=emotion)
             until = Gemini._dead.get(model, 0)
             if time.time() < until:
                 notes.append(f"{model}: đang tạm ngưng")
@@ -510,7 +633,7 @@ class Gemini:
         if self.use_edge and edge_available():
             try:
                 self.ctl.log("   (dùng giọng Edge dự phòng cho câu này)")
-                return self._edge(text, voice, lang_name)
+                return self._edge(text, voice, lang_name, style=emotion)
             except Exception as e:  # noqa
                 notes.append(f"edge: {str(e)[:80]}")
         raise QuotaExhausted("Không còn phương án TTS nào dùng được (" + "; ".join(notes) + ")", 600)
@@ -735,32 +858,62 @@ def clean_segments(segs, total):
     return out
 
 
+def _voice_energy_db(x, hop=320, sr=16000, lo=250.0, hi=3800.0):
+    """Năng lượng dải tần giọng nói (dB) theo khung 20 ms - ít bị nhạc nền trầm/cao lấn hơn RMS thường."""
+    nfr = len(x) // hop
+    out = np.empty(nfr, np.float32)
+    freqs = np.fft.rfftfreq(hop, 1.0 / sr)
+    band = (freqs >= lo) & (freqs <= hi)
+    win = np.hanning(hop).astype(np.float32)
+    for c0 in range(0, nfr, 20000):                      # xử lý từng khúc để không tốn RAM với video dài
+        c1 = min(nfr, c0 + 20000)
+        fr = x[c0 * hop:c1 * hop].reshape(c1 - c0, hop) * win
+        e = (np.abs(np.fft.rfft(fr, axis=1)[:, band]) ** 2).sum(axis=1)
+        out[c0:c1] = 10 * np.log10(e + 1e-10)
+    k = 3                                                 # làm mượt 60 ms
+    return np.convolve(out, np.ones(k) / k, mode="same").astype(np.float32)
+
+
 def refine_with_audio(segs, src, ctl):
-    """Bám biên câu vào năng lượng âm thanh thật (Gemini hay lệch ~0.2-0.5s)."""
+    """Bám điểm bắt đầu/kết thúc câu vào lúc giọng người THẬT SỰ cất lên/dứt (Gemini hay lệch ~0.2-0.5s).
+    Chỉ dời khi thấy rõ một sườn lên (trước đó im hơn hẳn) - có nhạc nền liên tục thì giữ nguyên mốc của Gemini,
+    tránh kéo câu sớm hơn khẩu hình."""
     try:
         x = decode_pcm(src, 16000).astype(np.float32) / 32768.0
-        hop = 320  # 20 ms
-        nfr = len(x) // hop
-        rms = np.sqrt((x[:nfr * hop].reshape(nfr, hop) ** 2).mean(axis=1))
-        thr = max(np.percentile(rms, 10) * 4, 0.008)
-        act = rms > thr
-        fps = 16000 / hop
+        e = _voice_energy_db(x)
+        fps = 50.0
+        n = len(e)
+        moved = 0
         for s in segs:
-            a0, a1 = int(max(0, s.start - 0.35) * fps), int((s.start + 0.5) * fps)
-            idx = np.nonzero(act[a0:a1])[0]
-            if len(idx):
-                ns = (a0 + idx[0]) / fps - 0.03
-                if abs(ns - s.start) < 0.5 and s.end - ns > 0.3:
-                    s.start = max(0.0, ns)
-            b0, b1 = int(max(0, s.end - 0.5) * fps), int((s.end + 0.35) * fps)
-            idx = np.nonzero(act[b0:b1])[0]
-            if len(idx):
-                ne = (b0 + idx[-1]) / fps + 0.05
-                if abs(ne - s.end) < 0.5 and ne - s.start > 0.3:
-                    s.end = ne
+            f0 = int(s.start * fps)
+            ctx = e[max(0, f0 - 75):min(n, f0 + 20)]
+            if len(ctx) < 10:
+                continue
+            floor = float(np.percentile(ctx, 15))
+            a0, a1 = max(8, int((s.start - 0.30) * fps)), min(n, int((s.start + 0.40) * fps))
+            best = None
+            for i in range(a0, a1):
+                if e[i] > floor + 9 and e[i - 1] <= floor + 9 and float(e[i - 8:i].mean()) < floor + 5:
+                    if best is None or abs(i - f0) < abs(best - f0):
+                        best = i
+            if best is not None:
+                ns = max(0.0, best / fps - 0.02)
+                if s.end - ns > 0.3:
+                    moved += abs(ns - s.start) > 0.04
+                    s.start = ns
+            g0 = int(s.end * fps)
+            b0, b1 = max(int(s.start * fps) + 10, int((s.end - 0.40) * fps)), min(n - 9, int((s.end + 0.30) * fps))
+            last = None
+            for i in range(b0, b1):
+                if e[i] > floor + 9 and e[i + 1] <= floor + 9 and float(e[i + 1:i + 9].mean()) < floor + 5:
+                    if last is None or abs(i - g0) < abs(last - g0):
+                        last = i
+            if last is not None and last / fps + 0.05 - s.start > 0.3:
+                s.end = last / fps + 0.05
         for a, b in zip(segs, segs[1:]):
             if a.end > b.start:
                 a.end = max(a.start + 0.3, b.start)
+        ctl.log(f"   căn theo giọng thật: chỉnh mốc bắt đầu {moved}/{len(segs)} câu")
     except Exception as e:  # noqa
         ctl.log(f"   (bỏ qua bước căn biên theo âm thanh: {e})")
     return segs
@@ -819,19 +972,27 @@ def analyze_story(gem, segs, src_lang, tgt_name, genre_guide, user_ctx, ctl, wor
     prompt = f"""You are the lead translator preparing to translate a full script into {tgt_name}.
 Read the whole script below (format: id|speaker|text{', original language: ' + src_lang if src_lang != 'Tự nhận diện' else ''}).
 The text comes from automatic speech recognition, so some words may be misheard: use the story context to
-recognise the real names and terms.
+recognise the real names and terms. The speaker ids come from the voices and are reliable: never reassign a line
+to another speaker.
+Kinship self-reference: parents and elders often refer to THEMSELVES by their kinship term (Chinese 妈/爸/姐/哥/奶奶,
+Vietnamese mẹ/bố/chị/anh). E.g. a mother saying "妈来跟你一起住" means "Mom (I) will come live with you", NOT a child
+addressing their mother. Work out who is talking to whom from the speaker's role and the whole conversation.
 {genre_guide}
 Return ONE JSON object:
 {{"synopsis": "3-5 sentences: setting, plot so far, tone",
   "characters": [{{"speaker": "S1", "name": "name if known (in {tgt_name} form) else ''", "gender": "male/female",
                   "role": "rank/relationship", "speech": "how they address others and are addressed in {tgt_name}"}}],
   "glossary": [{{"src": "term as in the script", "tgt": "fixed {tgt_name} rendering", "note": "type: person/place/sect/technique/title/item"}}],
-  "fixes": [{{"wrong": "obvious ASR mistake as written", "right": "correct term"}}],
+  "fixes": [{{"wrong": "a misheard NAME or TERM exactly as written (a few characters)", "right": "the correct name/term"}}],
   "setting": "ancient_fantasy" or "modern"}}
 Decide "setting" from the script itself: "ancient_fantasy" only for ancient/xianxia/wuxia/fantasy worlds; "modern" for present-day life
 (school, dorm, office, city, phones...). For a modern story use everyday modern forms of address
 (tôi/cậu/tớ/anh/chị/em/cô/bạn...), never archaic ones (ta/ngươi/bổn tọa).
 Include EVERY recurring proper name, title, place, organisation, technique, item and special term in the glossary.
+"fixes" is ONLY for misheard names/terms. Never rewrite sentences, never change pronouns (我/你/他/她...) and never
+change who does what - a line that seems odd is usually kinship self-reference or casual speech, not an ASR error.
+In "speech", state explicitly how the character refers to THEMSELVES and to each other main character in {tgt_name}
+(e.g. "xưng mẹ, gọi con gái là con").
 {('USER-SUPPLIED NOTES (authoritative, they override your guesses):' + chr(10) + user_ctx.strip()) if user_ctx.strip() else ''}
 SCRIPT:
 {script}"""
@@ -861,11 +1022,29 @@ def story_block(info, user_ctx):
         out.append("GLOSSARY (use exactly):\n" + "\n".join(
             f"- {g.get('src', '')} => {g.get('tgt', '')}" + (f"  [{g['note']}]" if g.get("note") else "")
             for g in gl if isinstance(g, dict)))
-    fx = info.get("fixes") or []
+    # chỉ nhận "sửa" kiểu tên/thuật ngữ ngắn; bỏ mọi sửa dính đại từ hoặc cả câu (dễ đảo người nói/xưng hô)
+    pron = set("我你他她您咱俺它们") | {"I ", "you", "he ", "she "}
+    fx = [f for f in (info.get("fixes") or []) if isinstance(f, dict)
+          and len(str(f.get("wrong", ""))) <= 12 and len(str(f.get("right", ""))) <= 12
+          and not any(p in str(f.get("wrong", "")) + str(f.get("right", "")) for p in pron)]
     if fx:
         out.append("LIKELY MISHEARD WORDS (read them as the right-hand term):\n" + "\n".join(
             f"- {f.get('wrong', '')} => {f.get('right', '')}" for f in fx if isinstance(f, dict)))
     return "\n\n".join(out)
+
+
+def speaker_notes(info):
+    """S1 -> "Mẹ (mẹ); xưng mẹ, gọi con" để mỗi câu dịch/rà soát biết ai đang nói và xưng hô thế nào."""
+    out = {}
+    for c in info.get("characters") or []:
+        if isinstance(c, dict) and c.get("speaker"):
+            parts = [str(c.get("name", "")).strip(), f"({c.get('role', '')})" if c.get("role") else "",
+                     f"{c.get('gender', '')}".strip()]
+            note = " ".join(p for p in parts if p)
+            if c.get("speech"):
+                note += f"; {c['speech']}"
+            out[str(c["speaker"])] = note[:160]
+    return out
 
 
 def translate(gem, segs, src_lang, tgt_name, cps, ctl, batch=25, workdir=None,
@@ -897,15 +1076,17 @@ def translate(gem, segs, src_lang, tgt_name, cps, ctl, batch=25, workdir=None,
         genre_guide = genre_guide.replace("Vietnamese", tgt_name)
     ctl.log(f"   thể loại áp dụng: {genre}")
     ctx_block = story_block(info, user_ctx)
+    who = speaker_notes(info)
     ctl.log(f"   bảng thuật ngữ: {len(info.get('glossary') or [])} mục, {len(info.get('characters') or [])} nhân vật")
 
     # ---- bước 1: dịch
+    net_failed = []
     for b0 in range(0, n, batch):
         ctl.check()
         ctl.progress(0.52 + 0.28 * b0 / max(1, n), "Gemini đang dịch")
         chunk = segs[b0:b0 + batch]
-        items = [{"id": b0 + i, "speaker": s.speaker, "emotion": s.emotion, "text": s.text,
-                  "seconds": round(s.end - s.start, 1)} for i, s in enumerate(chunk)]
+        items = [{"id": b0 + i, "speaker": s.speaker, "spoken_by": who.get(s.speaker, ""), "emotion": s.emotion,
+                  "text": s.text, "seconds": round(s.end - s.start, 1)} for i, s in enumerate(chunk)]
         ck = None
         got = {}
         if workdir:
@@ -933,7 +1114,11 @@ QUALITY RULES
 - Meaning first: translate what the character MEANS in this scene, not word by word. No omissions, no additions.
 - The source text may contain speech-recognition errors; use the story and glossary to read it correctly.
 - Names, titles and terms: follow the GLOSSARY exactly, identical on every line.
-- Pronouns/forms of address: follow the CHARACTERS notes and keep each pair of speakers consistent.
+- Pronouns/forms of address: each line is spoken BY the character in "spoken_by". Use exactly that character's
+  self-reference and the way they address the listener (from CHARACTERS), consistent for each pair of speakers.
+  Example: a mother talking to her child says "mẹ" for herself and "con" for the child; the child says "con"/"mẹ".
+- Kinship self-reference: a parent/elder may call THEMSELVES 妈/爸/姐/哥 (= "mẹ/bố/chị/anh" meaning "I"), so a line
+  by the mother that starts with 妈 is usually her talking about herself, not a child calling "Mom".
 - Each line is spoken aloud by a voice actor, so write natural, fluent spoken {tgt_name}. "seconds" is the time slot:
   prefer concise wording, but never lose key meaning (a later pass shortens lines that are really too long).
 - Lines are consecutive; use the neighbouring lines to resolve pronouns and incomplete sentences.
@@ -946,7 +1131,16 @@ Next lines (source, context only):
 
 Translate these lines:
 {json.dumps(need, ensure_ascii=False)}"""
-            data = _listify(gem.gen_json(prompt, temperature=0.3))
+            try:
+                data = _listify(gem.gen_json(prompt, temperature=0.3))
+            except (Cancelled, QuotaExhausted):
+                raise
+            except Exception as e:  # noqa
+                if not is_network_error(e):
+                    raise
+                ctl.log(f"   ! đoạn {b0 + 1}-{b0 + len(chunk)}: mất kết nối kéo dài ({str(e)[:80]}) -> tạm bỏ qua, dịch tiếp đoạn sau")
+                net_failed.append(f"{b0 + 1}-{b0 + len(chunk)}")
+                break
             ids = {it["id"] for it in need}
             for d in data:
                 try:
@@ -966,9 +1160,13 @@ Translate these lines:
             ctl.log(f"   ! {miss} câu chưa dịch được, tạm giữ nguyên bản gốc - sửa tay ở bảng bên phải")
         ctl.log(f"[Dịch 1/3] {min(b0 + batch, n)}/{n} câu")
 
+    if net_failed:
+        raise RuntimeError(f"Mất kết nối khi dịch các đoạn câu {', '.join(net_failed)}. Các đoạn khác đã dịch và lưu lại — "
+                           "kiểm tra mạng rồi bấm ① lần nữa, app chỉ dịch tiếp phần còn thiếu.")
+
     # ---- bước 2: rà soát
     if careful and n:
-        review_translation(gem, segs, src_lang, tgt_name, genre_guide, ctx_block, ctl, workdir)
+        review_translation(gem, segs, src_lang, tgt_name, genre_guide, ctx_block, ctl, workdir, who=who)
 
     # ---- bước 3: rút gọn câu quá dài
     fit_lengths(gem, segs, tgt_name, cps, max_speed, ctx_block, ctl, workdir)
@@ -1038,7 +1236,21 @@ Return ONLY a JSON array [{{"id": <id>, "style": "...", "speak": "..."}}].
     ctl.log(f"   {styled} câu có cách đọc riêng, {tagged} câu có tag âm thanh (tag không hiện trên phụ đề)")
 
 
-def review_translation(gem, segs, src_lang, tgt_name, genre_guide, ctx_block, ctl, workdir=None, batch=30):
+def _bad_pronoun_fix(old, new, reason, spoken_by):
+    """Chặn kiểu 'sửa' đảo người nói / xưng hô ngược (lỗi hay gặp khi câu mở đầu bằng 妈/爸)."""
+    if re.search(r"perspective|revers|swap|flip|who is speaking|speaker'?s? (identity|role)|góc nhìn|đảo", reason, re.I):
+        return "đảo người nói/xưng hô"
+    m = re.search(r"xưng\s+([^\s,;/()]+)", spoken_by or "", re.I)
+    if m:
+        me = m.group(1).lower()
+        def calls_self(t):          # người nói lại GỌI người khác bằng chính từ tự xưng của mình: "Mẹ, ..." / "Mẹ ơi"
+            return re.match(rf"\s*{re.escape(me)}\s*(,|ơi\b)", t.lower()) is not None
+        if me not in ("tôi", "ta", "mình") and calls_self(new) and not calls_self(old):
+            return f"người nói xưng '{me}' mà lại gọi người khác là '{me}'"
+    return ""
+
+
+def review_translation(gem, segs, src_lang, tgt_name, genre_guide, ctx_block, ctl, workdir=None, batch=30, who=None):
     """Người rà soát thứ hai: so từng câu dịch với nguyên bản, chỉ trả về những câu CẦN sửa."""
     n = len(segs)
     total_fix = 0
@@ -1046,7 +1258,8 @@ def review_translation(gem, segs, src_lang, tgt_name, genre_guide, ctx_block, ct
         ctl.check()
         ctl.progress(0.80 + 0.12 * b0 / max(1, n), "Gemini rà soát bản dịch")
         lo, hi = max(0, b0 - 3), min(n, b0 + batch + 3)
-        rows = [{"id": j, "speaker": segs[j].speaker, "source": segs[j].text, "translation": segs[j].trans,
+        rows = [{"id": j, "speaker": segs[j].speaker, "spoken_by": (who or {}).get(segs[j].speaker, ""),
+                 "source": segs[j].text, "translation": segs[j].trans,
                  "review": b0 <= j < b0 + batch} for j in range(lo, hi)]
         prompt = f"""You are the senior editor who proofreads a {tgt_name} translation against its source.
 {genre_guide}
@@ -1056,10 +1269,15 @@ def review_translation(gem, segs, src_lang, tgt_name, genre_guide, ctx_block, ct
 For every row with "review": true, compare "translation" with "source" and fix ONLY real problems:
 1. mistranslation, wrong meaning, reversed meaning, missing or added information;
 2. a name/title/term that differs from the GLOSSARY or is inconsistent with other rows;
-3. wrong or inconsistent pronouns/forms of address for the speaker's relationship;
+3. pronouns/forms of address that do not fit the character in "spoken_by" talking to their listener
+   (e.g. a mother must say "mẹ" for herself and "con" to her child, never the reverse);
 4. literal, stiff, machine-like phrasing that a native speaker would never say aloud;
-5. a source word that is probably a speech-recognition error and was translated wrongly because of it.
+5. a source word that is probably a speech-recognition error and was translated wrongly because of it
+   (names/terms only - never flip who is speaking or the I/you perspective; parents often call themselves 妈/爸).
 Rows with "review": false are context only. Do NOT rewrite lines that are already correct and natural.
+The translator already used "spoken_by" for pronouns. Change a pronoun ONLY when the line plainly contradicts how
+"spoken_by" refers to themselves/the listener. NEVER "reverse the perspective" because a line starts with 妈/爸/姐:
+that is the parent/elder talking about THEMSELVES ("妈来跟你住" = "mẹ đến ở với con").
 Keep corrected lines about as short as the original translation.
 Return ONLY a JSON array of corrections [{{"id": <id>, "text": "<corrected translation>", "reason": "<very short, English>"}}];
 return [] if nothing needs fixing.
@@ -1080,6 +1298,10 @@ return [] if nothing needs fixing.
             except Exception:  # noqa
                 continue
             if b0 <= j < min(n, b0 + batch) and t_ and t_ != segs[j].trans:
+                why = _bad_pronoun_fix(segs[j].trans, t_, str(d.get("reason", "")), (who or {}).get(segs[j].speaker, ""))
+                if why:
+                    ctl.log(f"   bỏ qua sửa #{j + 1} ({why}): {t_[:50]}")
+                    continue
                 ctl.log(f"   sửa #{j + 1}: {segs[j].trans[:45]} -> {t_[:45]}  ({str(d.get('reason', ''))[:50]})")
                 segs[j].trans = t_
                 total_fix += 1
@@ -1103,7 +1325,8 @@ def fit_lengths(gem, segs, tgt_name, cps, max_speed, ctx_block, ctl, workdir=Non
         ctl.check()
         part = bad[b0:b0 + 30]
         prompt = f"""Shorten these {tgt_name} dubbing lines so each is at most "max_chars" characters.
-Keep the full core meaning, names and tone; drop only filler and repeated words; stay natural when spoken.
+Keep the full core meaning, names and tone, and keep the speaker's pronouns/forms of address exactly
+(e.g. "mẹ"/"con" must stay as they are); drop only filler and repeated words; stay natural when spoken.
 Use the source only to check the meaning. Keep glossary terms unchanged.
 {ctx_block[:3500]}
 Return ONLY a JSON array [{{"id": <id>, "text": "<shortened>"}}].
@@ -1205,7 +1428,9 @@ def line_styles(segs, tgt_name, style_extra="", auto_rapid=True):
 
 
 def build_dub(gem, segs, voice_map, tgt_name, total, max_speed, orig_src, orig_vol,
-              workdir, threads, out_wav, ctl, style_extra="", auto_rapid=True):
+              workdir, threads, out_wav, ctl, style_extra="", auto_rapid=True, orig_gap_vol=1.0, offset=0.0):
+    """orig_vol: tiếng gốc lúc đang có lời lồng; orig_gap_vol: tiếng gốc ở đoạn không có lời lồng (tự giảm/tăng mượt);
+    offset: dời toàn bộ giọng lồng (giây, + là muộn hơn)."""
     styles = line_styles(segs, tgt_name, style_extra, auto_rapid)
     cache = os.path.join(workdir, "tts_cache")
     os.makedirs(cache, exist_ok=True)
@@ -1270,18 +1495,28 @@ def build_dub(gem, segs, voice_map, tgt_name, total, max_speed, orig_src, orig_v
     if failed:
         ctl.log(f"⚠ {len(failed)} câu chưa có tiếng (#{', #'.join(map(str, sorted(failed)))}). Bấm chạy lại bước 2 để đọc bù, các câu đã xong được giữ nguyên.")
     timeline = np.zeros(int((total + 1) * SR), dtype=np.float32)
-    if orig_vol > 0:
-        o = decode_pcm(orig_src, SR).astype(np.float32) / 32768.0 * orig_vol
-        timeline[:min(len(o), len(timeline))] += o[:len(timeline)]
+    FR = 240                                             # khung 10 ms cho đường giảm âm tiếng gốc
+    duck = np.zeros(len(timeline) // FR + 1, bool)
     for i, s in enumerate(segs):
         gap = (segs[i + 1].start - s.end) if i + 1 < len(segs) else 1.0
         x, cut = fit_to_slot(pcm[i], s.end - s.start, max(0.0, gap), max_speed)
         if cut:
             ctl.log(f"   ! câu #{i + 1} dài hơn khung thời gian nên bị cắt đuôi - hãy rút gọn bản dịch rồi chạy lại bước 2")
-        a = int(s.start * SR)
+        a = max(0, int((s.start + offset) * SR))
         seg_f = x.astype(np.float32) / 32768.0
-        timeline[a:a + len(seg_f)] += seg_f[:max(0, len(timeline) - a)]
+        b = min(len(timeline), a + len(seg_f))
+        if b > a:
+            timeline[a:b] += seg_f[:b - a]
+            duck[max(0, (a - int(0.12 * SR)) // FR):(b + int(0.20 * SR)) // FR + 1] = True
         ctl.progress(0.65 + 0.15 * (i + 1) / len(segs), "Căn thời gian")
+    if orig_vol > 0 or orig_gap_vol > 0:
+        env = np.where(duck, orig_vol, orig_gap_vol).astype(np.float32)
+        k = 15                                           # chuyển mức mượt trong ~150 ms
+        env = np.convolve(np.pad(env, (k // 2, k - k // 2 - 1), mode="edge"), np.ones(k) / k, mode="valid")
+        o = decode_pcm(orig_src, SR).astype(np.float32) / 32768.0
+        m = min(len(o), len(timeline)) // FR * FR
+        o = o[:m].reshape(-1, FR) * env[:m // FR, None]
+        timeline[:m] += o.reshape(-1)
     out = (np.clip(timeline, -1, 1) * 32767).astype(np.int16)
     with wave.open(out_wav, "wb") as w:
         w.setnchannels(1)
