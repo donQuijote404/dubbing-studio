@@ -116,7 +116,9 @@ App tự giảm và tăng tiếng gốc mượt quanh từng câu lồng. Khi t�
 
 ## 5. Tab Phụ đề
 
-- **Kiểu**: **Nền đen** (chữ trắng trên hộp đen, chỉnh được độ đậm) hoặc **Viền chữ**.
+- **Kiểu**: **Nền đen** (chữ trắng trên hộp đen ôm vừa chữ, chỉnh được độ đậm) hoặc **Viền chữ**.
+- **Viền khung nền**: độ dày 0–6 px (0 = tắt), màu viền Trắng / Vàng / Xám hoặc tự nhập.
+- **Thời gian hiện**: khi có lồng tiếng, phụ đề hiện lúc giọng lồng bắt đầu và **ẩn ngay khi giọng đọc xong câu đó**; không lồng tiếng thì theo thời gian câu gốc.
 - **Cỡ chữ** tính theo % chiều cao video. Câu dài tự co chữ cho vừa một dòng.
 - **Font**, **Màu chữ**.
 - **Song ngữ (giữ phụ đề cũ)**:

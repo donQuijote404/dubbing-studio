@@ -20,6 +20,7 @@ import random
 import asyncio
 import threading
 import subprocess
+import contextlib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -333,18 +334,52 @@ def vieneu_available(log=None):
         return False
 
 
+_VIENEU_FILES = (("pnnbao-ump/VieNeu-TTS-v3-Turbo", "onnx_update/vieneu_prefill.onnx"),
+                 ("pnnbao-ump/VieNeu-TTS-v3-Turbo", "denoiser.onnx"),
+                 ("OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX", "moss_audio_tokenizer_encode.onnx"))
+
+
+def vieneu_cached():
+    """Model VieNeu đã nằm trong cache HuggingFace của máy chưa (đã tải từ lần trước)."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        return all(isinstance(try_to_load_from_cache(r, f), str) for r, f in _VIENEU_FILES)
+    except Exception:  # noqa
+        return False
+
+
+def vieneu_ready():
+    return _vieneu is not None
+
+
 def _vieneu_model(log=None):
+    """Nạp VieNeu 1 lần cho cả phiên. Model đã có trên máy -> nạp OFFLINE (~2-3s, không hỏi mạng);
+    chỉ lần đầu mới tải ~600 MB."""
     global _vieneu
     with _vieneu_lock:
         if _vieneu is None:
             if not vieneu_available(log):
                 raise RuntimeError("Chưa cài được VieNeu (pip install vieneu)")
-            if log:
-                log("   (nạp model VieNeu - lần đầu tự tải ~600 MB, mất 1-2 phút...)")
             import logging
             logging.getLogger("vieneu").setLevel(logging.WARNING)
+            import huggingface_hub.constants as hc
+            cached = vieneu_cached()
+            if log:
+                log("   (nạp model VieNeu có sẵn trên máy...)" if cached else
+                    "   (lần đầu dùng VieNeu: đang tải model ~600 MB, mất 1-2 phút...)")
+            old = hc.HF_HUB_OFFLINE
+            if cached:
+                hc.HF_HUB_OFFLINE = True      # không gửi ~15 yêu cầu kiểm tra bản mới lên HuggingFace mỗi lần mở
             from vieneu import Vieneu
-            _vieneu = Vieneu()
+            try:
+                _vieneu = Vieneu()
+            except Exception:  # noqa
+                if not cached:
+                    raise
+                hc.HF_HUB_OFFLINE = old       # thiếu file nào đó -> cho tải bổ sung
+                _vieneu = Vieneu()
+            if log:
+                log("   VieNeu sẵn sàng.")
         return _vieneu
 
 
@@ -450,6 +485,8 @@ class Seg:
     gender: str = "male"
     emotion: str = ""
     trans: str = ""          # lời thoại: giọng đọc đúng câu này, phụ đề hiện câu này (bỏ tag <sigh>...)
+    dub_start: float = -1.0  # lúc giọng lồng thực sự bắt đầu / kết thúc (để phụ đề hiện/ẩn theo giọng)
+    dub_end: float = -1.0
 
 
 # --------------------------------------------------------------------------- ffmpeg
@@ -515,6 +552,17 @@ def parse_ts(v):
     return sec
 
 
+@contextlib.contextmanager
+def _locked(lock, ctl):
+    """Giữ khoá nhưng vẫn để nút Dừng có hiệu lực trong lúc chờ khoá."""
+    while not lock.acquire(timeout=0.3):
+        ctl.check()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 class Gemini:
     _tts_modes = {}             # model -> kiểu gọi TTS đã chạy được (nhớ cho cả phiên)
     _dead = {}                  # model -> thời điểm được thử lại (khi vừa hết quota/không tồn tại)
@@ -556,11 +604,37 @@ class Gemini:
     HTTP_TIMEOUT_MS = 300_000     # mỗi request tối đa 5 phút, quá thì coi là lỗi mạng và thử lại
 
     def _make_client(self):
-        try:
-            return self._genai.Client(api_key=self.api_key,
-                                      http_options=self.types.HttpOptions(timeout=self.HTTP_TIMEOUT_MS))
-        except Exception:  # noqa  (SDK cũ không có HttpOptions/timeout)
-            return self._genai.Client(api_key=self.api_key)
+        t = self.types
+        # TẮT vòng thử lại ngầm của SDK: SDK tự ngủ chờ khi gặp 429/503 mà không báo gì và không biết nút Dừng
+        # -> app trông như treo. Để mọi lỗi quay về _retry (chờ có ghi nhật ký, bấm Dừng được).
+        # http_status_codes=[599]: không thử lại theo mã HTTP nào; attempts=1: nhánh generate_content không thử lại.
+        for opts in (lambda: t.HttpOptions(timeout=self.HTTP_TIMEOUT_MS,
+                                           retry_options=t.HttpRetryOptions(attempts=1, http_status_codes=[599])),
+                     lambda: t.HttpOptions(timeout=self.HTTP_TIMEOUT_MS)):
+            try:
+                return self._genai.Client(api_key=self.api_key, http_options=opts())
+            except Exception:  # noqa  (SDK cũ không có các tuỳ chọn này)
+                continue
+        return self._genai.Client(api_key=self.api_key)
+
+    def _call(self, fn):
+        """Chạy 1 lời gọi mạng nhưng vẫn dừng được giữa chừng: bấm Dừng thì bỏ ngang request đang chờ
+        (nó chạy nốt ở nền rồi tự hết), không bắt người dùng đợi tới khi máy chủ trả lời."""
+        box, done = {}, threading.Event()
+
+        def run():
+            try:
+                box["r"] = fn()
+            except BaseException as e:  # noqa
+                box["e"] = e
+            finally:
+                done.set()
+        threading.Thread(target=run, daemon=True).start()
+        while not done.wait(0.25):
+            self.ctl.check()
+        if "e" in box:
+            raise box["e"]
+        return box["r"]
 
     def _reset_client(self):
         """Sau lỗi kết nối: bỏ kết nối cũ (có thể đã hỏng) và tạo client mới."""
@@ -602,7 +676,7 @@ class Gemini:
         while True:
             lim.acquire(self.ctl)
             try:
-                return fn()
+                return self._call(fn)
             except Cancelled:
                 raise
             except Exception as e:  # noqa
@@ -837,7 +911,7 @@ class Gemini:
         mode = Gemini._tts_modes.get(model)
         if mode in methods:
             return self._retry(methods[mode], key=model)
-        with Gemini._probe_lock:  # chỉ 1 luồng dò kiểu gọi, các luồng khác chờ rồi dùng kết quả
+        with _locked(Gemini._probe_lock, self.ctl):  # chỉ 1 luồng dò kiểu gọi, các luồng khác chờ (Dừng được)
             mode = Gemini._tts_modes.get(model)
             if mode in methods:
                 return self._retry(methods[mode], key=model)
@@ -850,7 +924,7 @@ class Gemini:
             for name in order:
                 Gemini.limiter(model).acquire(self.ctl)
                 try:
-                    data = methods[name]()
+                    data = self._call(methods[name])
                     Gemini._tts_modes[model] = name
                     self.ctl.log(f"   (TTS {model} dùng API: {name})")
                     return data
@@ -1629,7 +1703,8 @@ def build_dub(gem, segs, voice_map, tgt_name, total, max_speed, orig_src, orig_v
         return i, np.frombuffer(raw, np.int16)
 
     pcm = {}
-    with ThreadPoolExecutor(max_workers=max(1, threads)) as ex:
+    ex = ThreadPoolExecutor(max_workers=max(1, threads))
+    try:
         futs = [ex.submit(one, i) for i in range(len(segs))]
         try:
             for k, fut in enumerate(as_completed(futs), 1):
@@ -1653,6 +1728,8 @@ def build_dub(gem, segs, voice_map, tgt_name, total, max_speed, orig_src, orig_v
             for f in futs:
                 f.cancel()
             raise
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)     # bấm Dừng: không đợi các câu đang đọc dở
 
     if failed and len(failed) >= max(1, len(segs) // 4):
         raise RuntimeError(
@@ -1672,8 +1749,10 @@ def build_dub(gem, segs, voice_map, tgt_name, total, max_speed, orig_src, orig_v
         a = max(0, int((s.start + offset) * SR))
         seg_f = x.astype(np.float32) / 32768.0
         b = min(len(timeline), a + len(seg_f))
+        s.dub_start, s.dub_end = -1.0, -1.0
         if b > a:
             timeline[a:b] += seg_f[:b - a]
+            s.dub_start, s.dub_end = a / SR, b / SR
             duck[max(0, (a - int(0.12 * SR)) // FR):(b + int(0.20 * SR)) // FR + 1] = True
         ctl.progress(0.65 + 0.15 * (i + 1) / len(segs), "Căn thời gian")
     if orig_vol > 0 or orig_gap_vol > 0:
@@ -1736,40 +1815,136 @@ def _clean_ass(t):
     return (t or "").replace("{", "(").replace("}", ")").replace("\n", " ").replace("\\", "/").strip()
 
 
+_FONT_FILE_CACHE = {}
+
+
+def find_font_file(name, bold=True):
+    """Đường dẫn file font (ưu tiên bản đậm, vì phụ đề dùng chữ đậm) để đo bề rộng chữ giống libass."""
+    key = (name, bold)
+    if key in _FONT_FILE_CACHE:
+        return _FONT_FILE_CACHE[key]
+    n = (name or "Arial").strip()
+    variants = ([f"{n} Bold", f"{n}bd", f"{n.lower()}bd", f"{n}-Bold", f"{n.replace(' ', '')}-Bold"] if bold else []) + \
+        [n, n.lower(), n.replace(" ", "")]
+    dirs = [os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Fonts"),
+            "/System/Library/Fonts/Supplemental", "/System/Library/Fonts", "/Library/Fonts",
+            os.path.expanduser("~/Library/Fonts"), "/usr/share/fonts/truetype/msttcorefonts", "/usr/share/fonts/truetype/dejavu"]
+    found = None
+    for v in variants:
+        for d in dirs:
+            for ext in (".ttf", ".TTF", ".otf", ".ttc"):
+                p = os.path.join(d, v + ext)
+                if os.path.exists(p):
+                    found = p
+                    break
+            if found:
+                break
+        if found:
+            break
+    _FONT_FILE_CACHE[key] = found
+    return found
+
+
+_MEASURE_CACHE = {}
+
+
+def text_px_width(t, font, size):
+    """Bề rộng (px) libass vẽ câu t với cỡ chữ size. libass đặt (ascent+descent) của font = size,
+    nên đo bằng PIL rồi quy đổi theo tỉ lệ đó (đã đối chiếu với ffmpeg/libass: sai lệch ~1%)."""
+    path = find_font_file(font)
+    if not path:
+        return _text_width(t, size)
+    f = _MEASURE_CACHE.get(path)
+    if f is None:
+        from PIL import ImageFont
+        f = _MEASURE_CACHE[path] = ImageFont.truetype(path, 1000)
+    asc, desc = f.getmetrics()
+    k = size / float(asc + desc)
+    latin = "".join(c for c in t if not _is_cjk(c))
+    return f.getlength(latin) * k + sum(1 for c in t if _is_cjk(c)) * size
+
+
+def layout_sub(t, font, size, w):
+    """Cỡ chữ + chia dòng để câu vừa bề rộng w: co chữ tối đa còn 68%, vẫn dài thì xuống 2 dòng."""
+    limit = w * 0.96
+    width = text_px_width(t, font, size)
+    if width <= limit:
+        return size, [t]
+    fs = max(int(size * 0.68), int(size * limit / width))
+    if text_px_width(t, font, fs) <= limit:
+        return fs, [t]
+    words = t.split(" ")
+    if len(words) < 2:
+        return fs, [t]
+    best = min(range(1, len(words)), key=lambda k: abs(len(" ".join(words[:k])) - len(" ".join(words[k:]))))
+    lines = [" ".join(words[:best]), " ".join(words[best:])]
+    fs2 = max(int(size * 0.68), min(size, int(size * limit / max(text_px_width(x, font, size) for x in lines))))
+    return fs2, lines
+
+
+def sub_times(segs):
+    """Thời gian hiện phụ đề: theo lúc giọng lồng thực sự bắt đầu/kết thúc (nếu đã lồng tiếng), ẩn ngay khi
+    đọc xong câu; không chồng lên câu sau."""
+    out = []
+    for s in segs:
+        if s.dub_end > s.dub_start >= 0:
+            out.append([s.dub_start, max(s.dub_end, s.dub_start + 0.3)])
+        else:
+            out.append([s.start, s.end])
+    for a, b in zip(out, out[1:]):
+        if a[1] > b[0] - 0.02:
+            a[1] = max(a[0] + 0.2, b[0] - 0.02)
+    return out
+
+
 def make_ass(segs, W, H, region, font, size_pct, color, out_path, style="box", box_opacity=0.8,
-             bilingual=False):
-    """style="box": chữ trên nền hộp đen (BorderStyle 3, độ đậm = box_opacity); "outline": chữ viền đen.
-    bilingual: giữ nguyên phụ đề cũ trên video (region = vị trí phụ đề cũ), phụ đề dịch đặt ngay PHÍA TRÊN nó."""
+             bilingual=False, border_color="#FFFFFF", border_px=2.0):
+    """style="box": chữ trên hộp nền đen (độ đậm box_opacity) có viền border_color dày border_px (theo video 1080p);
+    style="outline": chữ viền đen. bilingual: giữ phụ đề cũ (region = vị trí của nó), phụ đề dịch đặt ngay PHÍA TRÊN."""
     x, y, w, h = region
     size = max(8, int(H * size_pct / 100))
-    if style == "box":
-        alpha = max(0, min(255, int(round((1 - float(box_opacity)) * 255))))   # ASS: 00 = đặc, FF = trong suốt
-        box_col = f"&H{alpha:02X}000000"
-        border, outline, shadow, outline_col, back_col = 3, max(3, round(size / 5)), 0, box_col, box_col
-    else:
-        border, outline, shadow = 1, max(2, round(size / 9)), max(1, round(size / 24))
-        outline_col, back_col = "&H00000000", "&H64000000"
-    ml, mr = x, max(0, W - (x + w))
     cx, cy = x + w // 2, y + h // 2
-    lines = [
-        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}", "WrapStyle: 0", "",
-        "[V4+ Styles]",
-        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,"
-        "Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,"
-        "MarginV,Encoding",
-        f"Style: Default,{font},{size},{_ass_color(color)},&H000000FF,{outline_col},{back_col},-1,0,0,0,100,100,0,0,"
-        f"{border},{outline},{shadow},5,{ml},{mr},0,1", "",
-        "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text",
-    ]
-    for s in segs:
+    head = ["[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}", "WrapStyle: 2",
+            "ScaledBorderAndShadow: yes", "", "[V4+ Styles]",
+            "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,"
+            "Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,"
+            "MarginV,Encoding"]
+    if style == "box":
+        head += [f"Style: Default,{font},{size},{_ass_color(color)},&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,"
+                 f"0,0,1,0,0,5,0,0,0,1",
+                 "Style: Box,Arial,20,&H00000000,&H000000FF,&H00FFFFFF,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1"]
+    else:
+        head.append(f"Style: Default,{font},{size},{_ass_color(color)},&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,"
+                    f"100,0,0,1,{max(2, round(size / 9))},{max(1, round(size / 24))},5,0,0,0,1")
+    lines = head + ["", "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text"]
+    pad = max(3, round(size / 5))
+    bw = max(1, round(float(border_px) * H / 1080)) if float(border_px) > 0 else 0
+    alpha = max(0, min(255, int(round((1 - float(box_opacity)) * 255))))
+    gap = max(4, round(size * 0.25))
+    for s, (t0, t1) in zip(segs, sub_times(segs)):
         t = _clean_ass(sub_text(s))
-        fs_t = fit_font(t, size, w)
-        if bilingual:      # mép dưới phụ đề dịch nằm ngay trên mép trên phụ đề cũ
-            bottom = max(fs_t, y - max(4, round(size * 0.25)) - (outline if style == "box" else 0))
-            body = f"{{\\an2\\pos({cx},{bottom})\\fs{fs_t}}}{t}"
+        if not t:
+            continue
+        fs, rows = layout_sub(t, font, size, w)
+        text = "\\N".join(rows)
+        when = f"{_ass_time(t0)},{_ass_time(t1)}"
+        if style == "box":
+            bx_w = int(max(text_px_width(r, font, fs) for r in rows) + 2 * pad)
+            bx_h = int(len(rows) * fs + 2 * pad)
+            if bilingual:                         # mép dưới (kể cả viền) nằm ngay trên phụ đề cũ
+                y0 = max(bw, y - gap - bw - bx_h)
+            else:
+                y0 = int(cy - bx_h / 2)
+            x0 = int(cx - bx_w / 2)
+            border = f"\\bord{bw}\\3c{_ass_c(border_color)}\\3a&H00&" if bw else "\\bord0"
+            lines.append(f"Dialogue: 0,{when},Box,,0,0,0,,{{\\an7\\pos({x0},{y0})\\p1{border}\\shad0"
+                         f"\\1c&H000000&\\1a&H{alpha:02X}&}}m 0 0 l {bx_w} 0 {bx_w} {bx_h} 0 {bx_h}{{\\p0}}")
+            lines.append(f"Dialogue: 1,{when},Default,,0,0,0,,{{\\an5\\pos({cx},{y0 + bx_h // 2})\\fs{fs}}}{text}")
+        elif bilingual:
+            lines.append(f"Dialogue: 0,{when},Default,,0,0,0,,{{\\an2\\pos({cx},{max(fs, y - gap)})\\fs{fs}}}{text}")
         else:
-            body = f"{{\\pos({cx},{cy})\\fs{fs_t}}}{t}"
-        lines.append(f"Dialogue: 0,{_ass_time(s.start)},{_ass_time(s.end)},Default,,0,0,0,,{body}")
+            lines.append(f"Dialogue: 0,{when},Default,,0,0,0,,{{\\an5\\pos({cx},{cy})\\fs{fs}}}{text}")
     with open(out_path, "w", encoding="utf-8-sig") as f:
         f.write("\n".join(lines) + "\n")
 
@@ -1779,9 +1954,8 @@ def write_srt(segs, path):
         ms = int(round(t * 1000))
         return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
     with open(path, "w", encoding="utf-8") as f:
-        for i, s in enumerate(segs, 1):
-            t = sub_text(s)
-            f.write(f"{i}\n{ts(s.start)} --> {ts(s.end)}\n{t}\n\n")
+        for i, (s, (t0, t1)) in enumerate(zip(segs, sub_times(segs)), 1):
+            f.write(f"{i}\n{ts(t0)} --> {ts(t1)}\n{sub_text(s)}\n\n")
 
 
 def _even_box(r, W, H):

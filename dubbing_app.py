@@ -68,7 +68,7 @@ STYLE_PRESETS = {               # phong cách chung (cụm tiếng Anh ngắn ch
 }
 SAMPLES = {"vi": "Xin chào, đây là giọng đọc thử cho video của bạn.",
            "en": "Hello, this is a voice sample for your video."}
-ASS_FONT_EM = 0.87   # cỡ chữ ASS ~ chiều cao dòng; quy ra cỡ em của PIL để xem trước gần đúng
+ASS_FONT_EM = 0.89   # cỡ chữ ASS ~ chiều cao dòng; quy ra cỡ em của PIL để xem trước gần đúng
 
 
 def mmss(t):
@@ -95,6 +95,8 @@ def load_font(name, px):
     cands = names + [os.path.join(d, n) for d in dirs for n in names] + \
         ["arial.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf", "DejaVuSans.ttf"]
     font = None
+    bold = core.find_font_file(name)          # phụ đề dùng chữ đậm -> xem trước bằng bản đậm nếu có
+    cands = ([bold] if bold else []) + cands
     for c in cands:
         try:
             font = ImageFont.truetype(c, px)
@@ -195,6 +197,7 @@ class App(ctk.CTk):
             var.trace_add("write", lambda *_, k=k: self._on_var(k))
         self._update_hints()
         self.redraw()
+        self.after(800, self._warm_vieneu)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
 
@@ -223,6 +226,7 @@ class App(ctk.CTk):
             "threads": tk.IntVar(value=2),
             "blur": tk.DoubleVar(value=25), "cover": tk.DoubleVar(value=0.28),
             "sub_style": tk.StringVar(value=SUB_BOX), "box_opacity": tk.DoubleVar(value=0.8),
+            "box_border": tk.DoubleVar(value=2.0), "border_color": tk.StringVar(value="#FFFFFF"),
             "font": tk.StringVar(value="Arial"), "size": tk.DoubleVar(value=5.5),
             "color": tk.StringVar(value="#FFFFFF"),
             "bilingual": tk.BooleanVar(value=False),
@@ -469,6 +473,15 @@ class App(ctk.CTk):
         self._full(b, ctk.CTkSwitch(b, text="Chèn phụ đề mới", variable=v["do_sub"], onvalue=True, offvalue=False))
         self._row(b, "Kiểu", ctk.CTkSegmentedButton(b, values=[SUB_BOX, SUB_OUTLINE], variable=v["sub_style"]))
         self.sl_box = self._slider(b, "Độ đậm nền đen", v["box_opacity"], 0.2, 1.0, pct, 16)
+        self.sl_border = self._slider(b, "Viền khung nền", v["box_border"], 0, 6,
+                                      lambda x: "tắt" if float(x) < 0.5 else f"{float(x):.0f} px", 6)
+        bf = ctk.CTkFrame(b, fg_color="transparent")
+        ctk.CTkEntry(bf, textvariable=v["border_color"], width=78).pack(side="left", padx=(0, 6))
+        for name, hexc in (("Trắng", "#FFFFFF"), ("Vàng", "#FFE14D"), ("Xám", "#9CA3AF")):
+            ctk.CTkButton(bf, text=name, width=46, fg_color="transparent", border_width=1,
+                          text_color=("gray10", "gray90"),
+                          command=lambda h=hexc: v["border_color"].set(h)).pack(side="left", padx=(0, 4))
+        self._row(b, "Màu viền", bf)
         self._slider(b, "Cỡ chữ", v["size"], 3, 9, lambda x: f"{float(x):.1f}% chiều cao", 24)
         self._row(b, "Font", ctk.CTkEntry(b, textvariable=v["font"]))
         cf = ctk.CTkFrame(b, fg_color="transparent")
@@ -641,10 +654,12 @@ class App(ctk.CTk):
     def _on_var(self, key):
         if key in ("tts_engine", "tgt_lang"):
             self._refresh_voice_menus()
+        if key == "tts_engine":
+            self._warm_vieneu()
         if self._save_job:
             self.after_cancel(self._save_job)
         self._save_job = self.after(600, self._save_cfg)
-        if key in ("do_blur", "do_sub", "blur", "cover", "sub_style", "box_opacity", "font", "size", "color",
+        if key in ("do_blur", "do_sub", "blur", "cover", "sub_style", "box_opacity", "font", "size", "color", "box_border", "border_color",
                    "bilingual"):
             self._schedule_preview()
         self._update_hints()
@@ -697,6 +712,7 @@ class App(ctk.CTk):
             (self.card_one if mode == VOICE_ONE else self.card_multi).pack(fill="x", pady=(0, 10))
 
         self.sl_box.configure(state="normal" if v["sub_style"].get() == SUB_BOX else "disabled")
+        self.sl_border.configure(state="normal" if v["sub_style"].get() == SUB_BOX else "disabled")
         bi = bool(v["bilingual"].get())
         self.lbl_blur_note.configure(text="Đang bật song ngữ: phụ đề cũ được giữ nguyên, chỉ làm mờ vùng che thêm (đỏ)."
                                      if bi else "", text_color=("#1d4ed8", "#60a5fa"))
@@ -874,27 +890,40 @@ class App(ctk.CTk):
             x, y, w, h = self.sub_region
             size = max(8, int(self.info["h"] * float(v["size"]) / 100))
             text, _ = self._current_text()
-            fs = core.fit_font(text, size, w)
-            font = load_font(v["font"].strip() or "Arial", fs * s * ASS_FONT_EM)
-            try:
-                col = ImageColor.getrgb(v["color"].strip())[:3]
-            except Exception:  # noqa
-                col = (255, 255, 255)
-            box = v["sub_style"] == SUB_BOX
-            pad = max(3, round(size / 5)) * s
-            cx = (x + w / 2) * s
-            if v["bilingual"]:          # giống make_ass: mép dưới phụ đề dịch nằm ngay trên phụ đề cũ
-                bottom = max(fs, y - max(4, round(size * 0.25)) - (max(3, round(size / 5)) if box else 0)) * s
-                anchor, pos = "md", (cx, bottom)
+            fname = v["font"].strip() or "Arial"
+            fsz, rows = core.layout_sub(text, fname, size, w)
+            font = load_font(fname, fsz * s * ASS_FONT_EM)
+
+            def rgb(c, dflt):
+                try:
+                    return ImageColor.getrgb(c.strip())[:3]
+                except Exception:  # noqa
+                    return dflt
+            col = rgb(v["color"], (255, 255, 255))
+            cx = x + w / 2
+            gap = max(4, round(size * 0.25))
+            if v["sub_style"] == SUB_BOX:      # cùng cách tính với make_ass
+                pad = max(3, round(size / 5))
+                bw = max(1, round(float(v["box_border"]) * self.info["h"] / 1080)) if float(v["box_border"]) >= 0.5 else 0
+                bx_w = max(core.text_px_width(r, fname, fsz) for r in rows) + 2 * pad
+                bx_h = len(rows) * fsz + 2 * pad
+                y0 = max(bw, y - gap - bw - bx_h) if v["bilingual"] else (y + h / 2) - bx_h / 2
+                x0 = cx - bx_w / 2
+                X0, Y0, X1, Y1 = x0 * s, y0 * s, (x0 + bx_w) * s, (y0 + bx_h) * s
+                if bw:                          # 4 dải viền quanh khung (không đè lên lòng khung)
+                    o, bc = bw * s, rgb(v["border_color"], (255, 255, 255)) + (255,)
+                    for rr in ((X0 - o, Y0 - o, X1 + o, Y0), (X0 - o, Y1, X1 + o, Y1 + o),
+                               (X0 - o, Y0, X0, Y1), (X1, Y0, X1 + o, Y1)):
+                        d.rectangle(rr, fill=bc)
+                d.rectangle((X0, Y0, X1, Y1), fill=(0, 0, 0, int(255 * float(v["box_opacity"]))))
+                for i, r in enumerate(rows):
+                    d.text((cx * s, (y0 + pad + fsz * (i + 0.5)) * s), r, font=font, fill=col + (255,), anchor="mm")
             else:
-                anchor, pos = "mm", (cx, (y + h / 2) * s)
-            if box:
-                l, t, r, b = d.textbbox(pos, text, font=font, anchor=anchor)
-                d.rectangle((l - pad, t - pad, r + pad, b + pad), fill=(0, 0, 0, int(255 * float(v["box_opacity"]))))
-                d.text(pos, text, font=font, fill=col + (255,), anchor=anchor)
-            else:
-                d.text(pos, text, font=font, fill=col + (255,), anchor=anchor,
-                       stroke_width=max(1, round(max(2, round(size / 9)) * s)), stroke_fill=(0, 0, 0, 255))
+                n = len(rows)
+                top = (max(fsz, y - gap) - n * fsz) if v["bilingual"] else (y + h / 2) - n * fsz / 2
+                for i, r in enumerate(rows):
+                    d.text((cx * s, (top + fsz * (i + 0.5)) * s), r, font=font, fill=col + (255,), anchor="mm",
+                           stroke_width=max(1, round(max(2, round(size / 9)) * s)), stroke_fill=(0, 0, 0, 255))
             img = Image.alpha_composite(img, ov)
         return img.convert("RGB")
 
@@ -1017,6 +1046,21 @@ class App(ctk.CTk):
     def _set_spk_voice(self, sp, voice):
         self.voice_map[sp] = voice
         self._save_voice_map()
+
+    def _warm_vieneu(self):
+        """Đang chọn VieNeu -> nạp sẵn model ở nền để bấm ② / nghe thử là dùng được ngay."""
+        if self.vars["tts_engine"].get() != ENGINE_VIENEU or core.vieneu_ready() or getattr(self, "_vieneu_warming", False):
+            return
+        self._vieneu_warming = True
+
+        def work():
+            try:
+                core._vieneu_model(log=lambda m: self.q.put(("log", m)))
+            except Exception as e:  # noqa
+                self.q.put(("log", f"Không nạp được VieNeu: {e}"))
+            finally:
+                self._vieneu_warming = False
+        threading.Thread(target=work, daemon=True).start()
 
     def _clone_all(self):
         if not self.segs:
@@ -1231,6 +1275,8 @@ class App(ctk.CTk):
                 segs = self.segs
                 dub = None
                 ctl.log("== Bước 2: " + ("lồng tiếng + " if v["do_dub"] else "") + "xuất video")
+                for s_ in segs:                      # phụ đề hiện/ẩn theo giọng lồng của LẦN này (không lồng -> theo gốc)
+                    s_.dub_start, s_.dub_end = -1.0, -1.0
                 if v["do_dub"]:
                     gem = self._gemini(v, ctl)
                     if any(x == core.CLONE for x in vm.values()):
@@ -1256,7 +1302,8 @@ class App(ctk.CTk):
                 core.make_ass(segs, self.info["w"], self.info["h"], sub_region, v["font"], v["size"],
                               v["color"], os.path.join(self.workdir, "subs.ass"),
                               style="box" if v["sub_style"] == SUB_BOX else "outline",
-                              box_opacity=float(v["box_opacity"]), bilingual=bi)
+                              box_opacity=float(v["box_opacity"]), bilingual=bi,
+                              border_color=v["border_color"], border_px=float(v["box_border"]))
                 core.write_srt(segs, f"{base}_dub_{code}.srt")
                 core.render_video(self.video, out, self.info, self.workdir, ctl,
                                   blur_regions=([] if bi else [sub_region]) + extras, sub_region=sub_region,
