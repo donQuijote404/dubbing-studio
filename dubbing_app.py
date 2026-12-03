@@ -53,7 +53,10 @@ DANGER, DANGER_H = "#dc2626", "#b91c1c"
 
 VOICE_LABELS = {**{x: f"{x} · nữ" for x in core.VOICES_F}, **{x: f"{x} · nam" for x in core.VOICES_M}}
 ENGINE_GEMINI, ENGINE_EDGE, ENGINE_MIX = "Chỉ Gemini", "Chỉ Edge (miễn phí)", "Gemini, hết hạn mức thì dùng Edge"
-ENGINES = [ENGINE_GEMINI, ENGINE_EDGE, ENGINE_MIX]
+ENGINE_VIENEU = "Giọng tự nhiên / clone giọng gốc (VieNeu)"
+ENGINES = [ENGINE_GEMINI, ENGINE_EDGE, ENGINE_MIX, ENGINE_VIENEU]
+LOCAL_ENGINES = (ENGINE_EDGE, ENGINE_VIENEU)      # không cần API key để nghe thử
+CLONE_LABEL = "🎭 Clone giọng gốc"
 DEFAULT_TTS = "gemini-3.8-flash-lite-tts"
 STYLE_PRESETS = {               # phong cách chung (cụm tiếng Anh ngắn cho speech_metadata.style)
     "Không thêm (khuyến nghị)": "",
@@ -207,6 +210,7 @@ class App(ctk.CTk):
             "tgt_lang": tk.StringVar(value="Tiếng Việt"),
             "mode": tk.StringVar(value=MODES[0]),
             "genre": tk.StringVar(value=list(core.GENRES)[0]), "careful": tk.BooleanVar(value=True),
+            "shorten": tk.BooleanVar(value=False),
             "context": tk.StringVar(value=""),
             "do_blur": tk.BooleanVar(value=True), "do_sub": tk.BooleanVar(value=True),
             "do_dub": tk.BooleanVar(value=True),
@@ -221,7 +225,7 @@ class App(ctk.CTk):
             "sub_style": tk.StringVar(value=SUB_BOX), "box_opacity": tk.DoubleVar(value=0.8),
             "font": tk.StringVar(value="Arial"), "size": tk.DoubleVar(value=5.5),
             "color": tk.StringVar(value="#FFFFFF"),
-            "bilingual": tk.BooleanVar(value=False), "sub_full": tk.BooleanVar(value=True),
+            "bilingual": tk.BooleanVar(value=False),
         }
 
     # ------------------------------------------------------------------ khối giao diện dùng chung
@@ -276,6 +280,12 @@ class App(ctk.CTk):
     def _voice_label(self, voice):
         if not voice:
             return ""
+        eng = self.vars["tts_engine"].get()
+        if voice == core.CLONE:
+            return CLONE_LABEL if eng == ENGINE_VIENEU else "🎭 Clone (chỉ VieNeu)"
+        if eng == ENGINE_VIENEU:
+            name, desc = core.vieneu_preset_for(voice)
+            return f"{'♀' if voice in core.VOICES_F else '♂'} {name} · {desc.split(' · ')[0]}"
         if not self._is_edge():
             return VOICE_LABELS.get(voice, voice)
         lang = core.TARGET_LANGS.get(self.vars["tgt_lang"].get(), ("", "English", 0))[1]
@@ -286,11 +296,13 @@ class App(ctk.CTk):
         p = core.EDGE_PITCH[k % len(core.EDGE_PITCH)]
         name = (f if fem else m).split("-")[-1].replace("Neural", "")
         tone = "chuẩn" if p == 0 else (f"trầm {p}Hz" if p < 0 else f"cao +{p}Hz")
-        return f"{'Nữ' if fem else 'Nam'} · {name} · {tone}"
+        return f"{'♀' if fem else '♂'} {name} · {tone}"
 
     def _voice_options(self, gender=None):
         voices = core.VOICES_F if gender == "female" else core.VOICES_M if gender == "male" \
             else core.VOICES_F + core.VOICES_M
+        if gender is None and self.vars["tts_engine"].get() == ENGINE_VIENEU:
+            voices = [core.CLONE] + list(voices)
         labels = [self._voice_label(x) for x in voices]
         return labels, dict(zip(labels, voices))
 
@@ -322,6 +334,9 @@ class App(ctk.CTk):
                 pass
         self._voice_menus = alive
         self._fill_speakers()
+        if self.vars["tts_engine"].get() != ENGINE_VIENEU and self.vars["single_voice"].get() == core.CLONE:
+            self.vars["single_voice"].set("Charon")
+            self.om_single.set(self._voice_label("Charon"))
 
     # ------------------------------------------------------------------ thanh tiêu đề
     def _build_header(self):
@@ -361,6 +376,10 @@ class App(ctk.CTk):
         self._row(b, "Thể loại", ctk.CTkOptionMenu(b, variable=v["genre"], values=list(core.GENRES)))
         self._full(b, ctk.CTkCheckBox(b, text="Dịch kỹ: rà soát lại từng câu\n(chính xác hơn, tốn thêm lượt gọi)",
                                       variable=v["careful"], onvalue=True, offvalue=False), pady=(6, 0))
+        self._full(b, ctk.CTkCheckBox(b, text="Rút gọn câu quá dài cho kịp lồng tiếng\n(lời thoại và phụ đề cùng ngắn đi)",
+                                      variable=v["shorten"], onvalue=True, offvalue=False), pady=(6, 0))
+        self._hint(b, "Nên tắt: giữ bản dịch đủ nghĩa, giọng đọc nói đúng câu phụ đề; câu dài được đọc nhanh hơn "
+                      "(chỉnh 'Tăng tốc giọng tối đa' ở tab Giọng đọc).", padx=(28, 0))
         b = self._section(pg, "Bối cảnh · tên nhân vật · thuật ngữ",
                           "Mỗi dòng 1 mục, ví dụ:\n剑帝 = Kiếm Đế\n苏凌 = Tô Lăng, nam chính, xưng 'ta' gọi 'ngươi'")
         self.txt_ctx = ctk.CTkTextbox(b, height=150)
@@ -376,7 +395,10 @@ class App(ctk.CTk):
         for val, desc in ((ENGINE_GEMINI, "Giọng tự nhiên, có cảm xúc. Tốn hạn mức API Gemini."),
                           (ENGINE_EDGE, "Miễn phí, không lo hạn mức. Mỗi ngôn ngữ 1 giọng nam + 1 nữ "
                                         "(đổi cao độ để khác nhau), đọc đều, không cảm xúc."),
-                          (ENGINE_MIX, "Dùng Gemini; câu nào hết hạn mức thì đọc bằng Edge.")):
+                          (ENGINE_MIX, "Dùng Gemini; câu nào hết hạn mức thì đọc bằng Edge."),
+                          (ENGINE_VIENEU, "Giọng tiếng Việt tự nhiên (20+ giọng mẫu Bắc/Trung/Nam) hoặc 🎭 clone giọng "
+                                          "gốc của từng nhân vật từ video. Chạy trên máy, không cần mạng. Lần đầu tự cài "
+                                          "(vài trăm MB) và tải model ~600 MB.")):
             self._full(b, ctk.CTkRadioButton(b, text=val, variable=v["tts_engine"], value=val, font=self.f_bold),
                        pady=(8, 0))
             self._hint(b, desc, padx=(28, 0))
@@ -407,6 +429,8 @@ class App(ctk.CTk):
         self.btn_reassign = ctk.CTkButton(b, text="↺  Chia lại tự động", fg_color="transparent", border_width=1,
                                           text_color=("gray10", "gray90"), command=self._reassign_voices)
         self._full(b, self.btn_reassign, pady=(8, 0))
+        self.btn_clone_all = ctk.CTkButton(b, text="🎭  Clone giọng gốc cho tất cả nhân vật", command=self._clone_all)
+        self._full(b, self.btn_clone_all, pady=(6, 0))
         self._fill_speakers()
 
         b = self._section(pg, "Phong cách đọc", "Gemini 3.8 TTS hiểu trực tiếp; Edge mô phỏng bằng tốc độ/âm lượng/cao độ.")
@@ -462,10 +486,6 @@ class App(ctk.CTk):
                                     offvalue=False, font=self.f_bold))
         self._hint(b, "Khung cam = vị trí phụ đề cũ (vẽ ôm sát hoặc bấm ✨ Tự dò). Phụ đề cũ KHÔNG bị làm mờ/phủ tối; "
                       "vùng che thêm (đỏ) vẫn làm mờ như thường.")
-        self._full(b, ctk.CTkCheckBox(b, text="Phụ đề dịch đủ nghĩa (không rút gọn\nnhư lời lồng tiếng)",
-                                      variable=v["sub_full"], onvalue=True, offvalue=False), pady=(8, 0))
-        self._hint(b, "Lời lồng tiếng phải rút gọn cho kịp thời gian; phụ đề thì giữ đủ nghĩa. Sửa ở cột “Phụ đề” "
-                      "trong bảng câu.")
 
         b = self._section(pg, "Che chữ cũ",
                           "Vẽ vùng trên khung xem trước bên phải. Vùng phụ đề (cam) và vùng che thêm (đỏ) đều bị làm mờ.")
@@ -569,8 +589,7 @@ class App(ctk.CTk):
         self.seg_frame.pack(fill="both", expand=True)
         self.seg_frame.grid_columnconfigure(3, weight=1)
         self.seg_frame.grid_columnconfigure(4, weight=2)
-        self.seg_frame.grid_columnconfigure(5, weight=2)
-        self.seg_frame.grid_columnconfigure(6, weight=0)
+        self.seg_frame.grid_columnconfigure(5, weight=0)
         self.log_box = ctk.CTkTextbox(self.btabs.tab(BT_LOG), font=ctk.CTkFont(family="Consolas", size=12))
         self.log_box.pack(fill="both", expand=True)
         self._fill_segs()
@@ -602,13 +621,13 @@ class App(ctk.CTk):
             v["voice_mode"].set(VOICE_MULTI)
         if v["sub_style"].get() not in (SUB_BOX, SUB_OUTLINE):
             v["sub_style"].set(SUB_BOX)
-        if v["single_voice"].get() not in VOICE_LABELS:
+        if v["single_voice"].get() not in VOICE_LABELS and v["single_voice"].get() != core.CLONE:
             v["single_voice"].set("Charon")
         if "tts_engine" not in d:           # config cũ: 'edge' trong ô Model TTS / ô tick Edge dự phòng
             legacy_edge = v["tts_model"].get().strip().lower() in ("edge", "edge-tts")
             v["tts_engine"].set(ENGINE_EDGE if legacy_edge else ENGINE_MIX if v["tts_edge"].get() else ENGINE_GEMINI)
-        if v["tts_engine"].get() not in ENGINES:
-            v["tts_engine"].set(ENGINE_GEMINI)
+        if v["tts_engine"].get() not in ENGINES:      # vd bộ đọc Piper cũ đã bỏ -> dùng VieNeu (cũng chạy trên máy)
+            v["tts_engine"].set(ENGINE_VIENEU if "Piper" in v["tts_engine"].get() else ENGINE_GEMINI)
         if v["tts_model"].get().strip().lower() in ("", "edge", "edge-tts"):
             v["tts_model"].set(DEFAULT_TTS)
         if not v["api_key"].get():
@@ -626,7 +645,7 @@ class App(ctk.CTk):
             self.after_cancel(self._save_job)
         self._save_job = self.after(600, self._save_cfg)
         if key in ("do_blur", "do_sub", "blur", "cover", "sub_style", "box_opacity", "font", "size", "color",
-                   "bilingual", "sub_full"):
+                   "bilingual"):
             self._schedule_preview()
         self._update_hints()
 
@@ -684,10 +703,13 @@ class App(ctk.CTk):
         if bi != getattr(self, "_shown_bi", None):
             self._shown_bi = bi
             self.redraw()
-        self.lbl_style_note.configure(
-            text="Đang dùng Edge: phong cách được mô phỏng bằng tốc độ/âm lượng/cao độ (giận → nhanh, to; thì thầm → "
-                 "nhỏ, chậm; buồn → chậm, trầm…). <short pause>/<long pause> thành khoảng lặng; tiếng cười, thở dài bị bỏ."
-            if self._is_edge() else "", text_color=("#1d4ed8", "#60a5fa"))
+        eng = v["tts_engine"].get()
+        note = {ENGINE_EDGE: "Đang dùng Edge: phong cách được mô phỏng bằng tốc độ/âm lượng/cao độ (giận → nhanh, to; "
+                             "thì thầm → nhỏ, chậm; buồn → chậm, trầm…). <short pause>/<long pause> thành khoảng lặng; "
+                             "tiếng cười, thở dài bị bỏ.",
+                ENGINE_VIENEU: "Đang dùng VieNeu: cách đọc theo giọng mẫu (clone thì giống giọng gốc), không đổi theo "
+                               "cảm xúc từng câu; <short pause>/<long pause> thành khoảng lặng."}.get(eng, "")
+        self.lbl_style_note.configure(text=note, text_color=("#1d4ed8", "#60a5fa"))
         try:
             c = "#%02x%02x%02x" % ImageColor.getrgb(v["color"].get().strip())[:3]
             self.btn_swatch.configure(fg_color=c, hover_color=c)
@@ -806,13 +828,12 @@ class App(ctk.CTk):
         self.redraw()
 
     def _sub_of(self, i):
-        """Chữ phụ đề câu i theo bảng đang sửa: cột Phụ đề (đủ nghĩa) hoặc cột Lời lồng tiếng."""
+        """Chữ phụ đề câu i theo bảng đang sửa (= đúng câu giọng đọc, bỏ tag <sigh>...)."""
         s = self.segs[i]
         if i < len(self.entries):
-            ent, full, _, _ = self.entries[i]
-            txt = (full.get().strip() if self.vars["sub_full"].get() else "") or ent.get().strip()
+            txt = self.entries[i][0].get().strip()
         else:
-            txt = core.sub_text(s, bool(self.vars["sub_full"].get()))
+            txt = core.sub_text(s)
         return core.strip_tags(txt or s.text)
 
     def _current_text(self):
@@ -982,7 +1003,8 @@ class App(ctk.CTk):
                 saved = json.load(f)
         except Exception:  # noqa
             pass
-        self.voice_map = {sp: saved[sp] if saved.get(sp) in VOICE_LABELS else auto[sp] for sp in auto}
+        self.voice_map = {sp: saved[sp] if saved.get(sp) in VOICE_LABELS or saved.get(sp) == core.CLONE else auto[sp]
+                          for sp in auto}
         self._save_voice_map()
 
     def _save_voice_map(self):
@@ -995,6 +1017,17 @@ class App(ctk.CTk):
     def _set_spk_voice(self, sp, voice):
         self.voice_map[sp] = voice
         self._save_voice_map()
+
+    def _clone_all(self):
+        if not self.segs:
+            return
+        self.voice_map = {sp: core.CLONE for sp in self._speaker_info()}
+        self._save_voice_map()
+        self._fill_speakers()
+
+    def _main_speaker(self):
+        info = self._speaker_info()
+        return next(iter(info)) if info else None
 
     def _reassign_voices(self):
         if not self.segs:
@@ -1011,8 +1044,10 @@ class App(ctk.CTk):
             ctk.CTkLabel(self.spk_box, text="Chạy bước ① để hiện danh sách nhân vật ở đây.",
                          font=self.f_small, text_color=MUTED).pack(padx=10, pady=12)
             self.btn_reassign.configure(state="disabled")
+            self.btn_clone_all.configure(state="disabled")
             return
         self.btn_reassign.configure(state="normal")
+        self.btn_clone_all.configure(state="normal" if self.vars["tts_engine"].get() == ENGINE_VIENEU else "disabled")
         for sp, d in self._speaker_info().items():
             g = d["g"].most_common(1)[0][0]
             row = ctk.CTkFrame(self.spk_box, fg_color="transparent")
@@ -1024,7 +1059,7 @@ class App(ctk.CTk):
                                   lambda x, sp=sp: self._set_spk_voice(sp, x), width=170)
             om.grid(row=0, column=1, sticky="e")
             ctk.CTkButton(row, text="▶", width=30,
-                          command=lambda sp=sp, t=d["sample"]: self.preview_voice(self.voice_map.get(sp), t)
+                          command=lambda sp=sp, t=d["sample"]: self.preview_voice(self.voice_map.get(sp), t, sp=sp)
                           ).grid(row=0, column=2, padx=(4, 0))
             if d["sample"]:
                 smp = d["sample"] if len(d["sample"]) <= 70 else d["sample"][:68] + "…"
@@ -1038,12 +1073,18 @@ class App(ctk.CTk):
         auto = core.assign_voices(self.segs, v["male"], v["female"])
         return {sp: self.voice_map.get(sp) or auto[sp] for sp in auto}
 
-    def preview_voice(self, voice, text=None):
+    def preview_voice(self, voice, text=None, sp=None):
         if not voice:
             return
         v = self._snapshot()
         edge = v["tts_engine"] == ENGINE_EDGE
-        if not edge and not v["api_key"].strip():
+        vieneu = v["tts_engine"] == ENGINE_VIENEU
+        if voice == core.CLONE and not (vieneu and self.segs and self.video):
+            return messagebox.showinfo("Clone giọng", "Clone giọng gốc cần bộ đọc VieNeu và đã chạy bước ① "
+                                                      "(để biết đoạn nào là giọng của nhân vật).")
+        sp = sp or self._main_speaker()
+        segs, video, workdir = list(self.segs), self.video, self.workdir
+        if v["tts_engine"] not in LOCAL_ENGINES and not v["api_key"].strip():
             self.tabs.set(TAB_API)
             return messagebox.showinfo("Thiếu API key", "Nhập Gemini API key trước (tab API).")
         code, lang_name, _ = core.TARGET_LANGS[v["tgt_lang"]]
@@ -1052,14 +1093,19 @@ class App(ctk.CTk):
 
         def work():
             try:
-                if edge:
+                if vieneu:
+                    vv = voice
+                    if voice == core.CLONE:
+                        vv = core.CLONE + ":" + core.extract_speaker_ref(segs, sp, video, workdir)
+                    raw = core.vieneu_tts_pcm(text, vv, lang_name, log=lambda m: self.q.put(("log", m)))
+                elif edge:
                     if not core.edge_available():
                         raise RuntimeError("Chưa cài edge-tts (pip install edge-tts)")
                     raw = core.edge_tts_pcm(text, voice, lang_name, (v["voice_style"] or "").strip())
                 else:
                     gem = self._gemini(v, core.Ctl(log=lambda m: self.q.put(("log", m))))
                     raw = gem.tts(text, voice, (v["voice_style"] or "").strip(), lang_name)
-                p = os.path.join(tempfile.gettempdir(), f"voice_preview_{voice}.wav")
+                p = os.path.join(tempfile.gettempdir(), f"voice_preview_{re.sub(r'[^A-Za-z0-9]', '_', str(voice))}.wav")
                 with wave.open(p, "wb") as w:
                     w.setnchannels(1)
                     w.setsampwidth(2)
@@ -1084,6 +1130,8 @@ class App(ctk.CTk):
     def _gemini(v, ctl):
         if v["tts_engine"] == ENGINE_EDGE:
             tts_model, fallback, use_edge = "edge", "", True
+        elif v["tts_engine"] == ENGINE_VIENEU:
+            tts_model, fallback, use_edge = "vieneu", "", False
         else:
             tts_model = (v["tts_model"] or "").strip()
             if tts_model.lower() in ("", "edge", "edge-tts"):
@@ -1138,7 +1186,7 @@ class App(ctk.CTk):
                 ctl.log(f"[ASR] {len(segs)} câu")
                 core.translate(gem, segs, v["src_lang"], tgt, cps, ctl, workdir=self.workdir, genre=v["genre"],
                                user_ctx=v["context"], careful=bool(v["careful"]), max_speed=float(v["max_speed"]),
-                               expressive=bool(v["expressive"]))
+                               expressive=bool(v["expressive"]), shorten=bool(v["shorten"]))
                 ctl.progress(1.0, "Xong bước ① — kiểm tra/sửa bản dịch rồi bấm ②")
                 self.q.put(("segs", segs))
             except core.Cancelled:
@@ -1160,15 +1208,15 @@ class App(ctk.CTk):
     def step2(self):
         if not self.segs or not self._check_ready():
             return
-        for ent, full, emo, s in self.entries:
+        for ent, emo, s in self.entries:
             s.trans = ent.get().strip() or s.text
-            s.full = full.get().strip()
             s.emotion = emo.get().strip()
         v = self._snapshot()
         if not self.sub_region:
             self.reset_sub_region(redraw=False)
         sub_region, extras = self.sub_region, list(self.extra_regions)
         vm = self._resolve_voice_map(v)
+        main_sp = self._main_speaker()
         bi = bool(v["bilingual"])
         vm_desc = ", ".join(f"{k}→{self._voice_label(x)}" for k, x in vm.items())
         self._busy(True)
@@ -1185,6 +1233,17 @@ class App(ctk.CTk):
                 ctl.log("== Bước 2: " + ("lồng tiếng + " if v["do_dub"] else "") + "xuất video")
                 if v["do_dub"]:
                     gem = self._gemini(v, ctl)
+                    if any(x == core.CLONE for x in vm.values()):
+                        if v["tts_engine"] == ENGINE_VIENEU:
+                            ctl.log("Cắt giọng mẫu của từng nhân vật để clone...")
+                            for sp_, x in list(vm.items()):
+                                if x == core.CLONE:
+                                    src_sp = main_sp if v["voice_mode"] == VOICE_ONE else sp_
+                                    vm[sp_] = core.CLONE + ":" + core.extract_speaker_ref(segs, src_sp, self.video,
+                                                                                          self.workdir)
+                        else:
+                            auto = core.assign_voices(segs, v["male"], v["female"])
+                            vm.update({sp_: auto[sp_] for sp_, x in vm.items() if x == core.CLONE})
                     ctl.log(f"Bộ đọc: {v['tts_engine']} · "
                             + ("Một giọng cho tất cả: " if v["voice_mode"] == VOICE_ONE else "Giọng theo nhân vật: ")
                             + vm_desc)
@@ -1197,8 +1256,8 @@ class App(ctk.CTk):
                 core.make_ass(segs, self.info["w"], self.info["h"], sub_region, v["font"], v["size"],
                               v["color"], os.path.join(self.workdir, "subs.ass"),
                               style="box" if v["sub_style"] == SUB_BOX else "outline",
-                              box_opacity=float(v["box_opacity"]), bilingual=bi, sub_full=bool(v["sub_full"]))
-                core.write_srt(segs, f"{base}_dub_{code}.srt", sub_full=bool(v["sub_full"]))
+                              box_opacity=float(v["box_opacity"]), bilingual=bi)
+                core.write_srt(segs, f"{base}_dub_{code}.srt")
                 core.render_video(self.video, out, self.info, self.workdir, ctl,
                                   blur_regions=([] if bi else [sub_region]) + extras, sub_region=sub_region,
                                   ass_name="subs.ass", do_blur=v["do_blur"], do_sub=v["do_sub"],
@@ -1251,10 +1310,10 @@ class App(ctk.CTk):
         if not self.segs:
             ctk.CTkLabel(self.seg_frame, text="Chưa có câu nào. Chọn video rồi bấm ① — lời thoại gốc và bản dịch sẽ hiện ở đây;\n"
                                               "sửa bản dịch trực tiếp ở cột bên phải trước khi bấm ②.",
-                         text_color=MUTED, justify="left").grid(row=0, column=0, columnspan=7, sticky="w", padx=8, pady=16)
+                         text_color=MUTED, justify="left").grid(row=0, column=0, columnspan=6, sticky="w", padx=8, pady=16)
             return
-        for c, t in enumerate(("#", "Thời gian", "Người nói", "Câu gốc", f"Lời lồng ({len(self.segs)} câu)",
-                               "Phụ đề", "Cách đọc")):
+        for c, t in enumerate(("#", "Thời gian", "Người nói", "Câu gốc", f"Lời thoại ({len(self.segs)} câu)",
+                               "Cách đọc")):
             ctk.CTkLabel(self.seg_frame, text=t, font=self.f_bold, text_color=MUTED, anchor="w").grid(
                 row=0, column=c, sticky="w", padx=4, pady=(0, 4))
         for i, s in enumerate(self.segs, 1):
@@ -1268,15 +1327,11 @@ class App(ctk.CTk):
             ent = ctk.CTkEntry(self.seg_frame)
             ent.insert(0, s.trans)
             ent.grid(row=i, column=4, sticky="ew", padx=4, pady=2)
-            full = ctk.CTkEntry(self.seg_frame)
-            full.insert(0, core.strip_tags(s.full or s.trans))
-            full.grid(row=i, column=5, sticky="ew", padx=4, pady=2)
-            full.bind("<KeyRelease>", self._schedule_preview)
             emo = ctk.CTkEntry(self.seg_frame, width=110, placeholder_text="bình thường")
             if s.emotion:
                 emo.insert(0, s.emotion)
-            emo.grid(row=i, column=6, sticky="ew", padx=4, pady=2)
-            self.entries.append((ent, full, emo, s))
+            emo.grid(row=i, column=5, sticky="ew", padx=4, pady=2)
+            self.entries.append((ent, emo, s))
 
     def _poll(self):
         try:

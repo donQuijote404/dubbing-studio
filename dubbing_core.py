@@ -78,6 +78,10 @@ class QuotaExhausted(Exception):
         self.retry_after = retry_after
 
 
+class ModelBusy(Exception):
+    """Model đang quá tải (503) - chuyển sang model dự phòng thay vì chờ lâu."""
+
+
 class ModelUnavailable(Exception):
     """Model không tồn tại / không hỗ trợ kiểu gọi nào -> bỏ qua model này, khỏi dò lại."""
 
@@ -260,8 +264,9 @@ def edge_prosody(style):
 _PAUSE_RE = re.compile(r"<\s*(short|long)\s+pause\s*>", re.I)
 
 
-def edge_tts_pcm(text, voice, lang_name, style=""):
-    """Đọc bằng Edge: phong cách -> tốc độ/âm lượng/cao độ; <short pause>/<long pause> -> khoảng lặng; tag khác bị bỏ."""
+def _speak_pieces(text, synth):
+    """Tách lời thoại theo <short pause>/<long pause> -> chèn khoảng lặng thật; các tag khác bị bỏ.
+    synth(text) -> PCM s16le mono 24 kHz."""
     pieces, last = [], 0
     for m in _PAUSE_RE.finditer(text or ""):
         pieces += [text[last:m.start()], 0.35 if m.group(1).lower() == "short" else 0.8]
@@ -274,13 +279,122 @@ def edge_tts_pcm(text, voice, lang_name, style=""):
         else:
             t = strip_tags(p)
             if re.search(r"\w", t):
-                seg = _edge_one(t, voice, lang_name, style)
-                if len(pieces) > 1:          # có khoảng lặng chèn thêm -> bỏ đoạn im lặng Edge tự thêm ở 2 đầu
+                seg = synth(t)
+                if len(pieces) > 1:          # có khoảng lặng chèn thêm -> bỏ đoạn im lặng thừa ở 2 đầu
                     seg = trim_silence(np.frombuffer(seg, np.int16), pad=0.08).tobytes()
                 out += seg
     if not out:
-        raise RuntimeError("Edge TTS không trả về audio")
+        raise RuntimeError("TTS không trả về audio")
     return bytes(out)
+
+
+def edge_tts_pcm(text, voice, lang_name, style=""):
+    """Đọc bằng Edge: phong cách -> tốc độ/âm lượng/cao độ; <short pause>/<long pause> -> khoảng lặng; tag khác bị bỏ."""
+    return _speak_pieces(text, lambda t: _edge_one(t, voice, lang_name, style))
+
+
+# --------------------------------------------------------------------------- VieNeu-TTS: giọng tự nhiên / clone giọng gốc (offline)
+# Apache-2.0, chạy CPU bằng onnxruntime (không cần torch). Lần đầu tự cài gói 'vieneu' và tải model ~600 MB.
+VIENEU_F = [("Trúc Ly", "Bắc · tự nhiên"), ("Ngọc Huyền", "Bắc · tự nhiên"), ("Đoan Trang", "Bắc · tự nhiên"),
+            ("Ngọc Linh", "Bắc · kể chuyện"), ("Mai Anh", "Bắc · tin tức"), ("Ngọc Trân", "Trung · tự nhiên"),
+            ("Thùy Dung", "Nam · tin tức"), ("Mỹ Duyên", "Nam · đọc truyện")]
+VIENEU_M = [("Hải Đăng", "Bắc · tự nhiên"), ("Thiện Minh", "Bắc · kể chuyện"), ("Quang Sơn", "Trung · tự nhiên"),
+            ("Thái Sơn", "Nam · kể chuyện"), ("Minh Đức", "Bắc · tin tức"), ("Phạm Tuyên", "Bắc · tự nhiên"),
+            ("Xuân Vĩnh", "Bắc · tự nhiên"), ("Thanh Bình", "Bắc · kể chuyện")]
+CLONE = "clone"                    # giá trị giọng đặc biệt: clone giọng gốc của nhân vật
+_vieneu = None
+_vieneu_lock = threading.Lock()     # engine CPU chạy từng câu một
+
+
+def vieneu_preset_for(voice):
+    """Tên giọng trong app (Kore, Charon...) -> (tên giọng mẫu VieNeu, mô tả)."""
+    fem = voice in VOICES_F
+    names, pool = (VOICES_F, VIENEU_F) if fem else (VOICES_M, VIENEU_M)
+    k = names.index(voice) if voice in names else 0
+    return pool[k % len(pool)]
+
+
+def vieneu_available(log=None):
+    try:
+        import vieneu  # noqa: F401
+        return True
+    except Exception:  # noqa
+        pass
+    if log:
+        log("   (lần đầu dùng VieNeu: đang cài gói 'vieneu' - vài trăm MB, có thể mất vài phút...)")
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "vieneu"], capture_output=True,
+                       creationflags=NO_WINDOW, timeout=1800)
+        import importlib
+        importlib.invalidate_caches()
+        import vieneu  # noqa: F401
+        return True
+    except Exception:  # noqa
+        return False
+
+
+def _vieneu_model(log=None):
+    global _vieneu
+    with _vieneu_lock:
+        if _vieneu is None:
+            if not vieneu_available(log):
+                raise RuntimeError("Chưa cài được VieNeu (pip install vieneu)")
+            if log:
+                log("   (nạp model VieNeu - lần đầu tự tải ~600 MB, mất 1-2 phút...)")
+            import logging
+            logging.getLogger("vieneu").setLevel(logging.WARNING)
+            from vieneu import Vieneu
+            _vieneu = Vieneu()
+        return _vieneu
+
+
+def extract_speaker_ref(segs, speaker, src, workdir, max_len=8.0):
+    """Cắt 3-8 giây giọng của một nhân vật từ video gốc làm mẫu để clone (ưu tiên các câu dài, rõ)."""
+    out = os.path.join(workdir, f"ref_{re.sub(r'[^A-Za-z0-9_-]', '_', speaker)}.wav")
+    if os.path.exists(out):
+        return out
+    mine = sorted((s for s in segs if s.speaker == speaker and s.end - s.start >= 1.0),
+                  key=lambda s: s.end - s.start, reverse=True)
+    if not mine:
+        mine = [s for s in segs if s.speaker == speaker]
+    if not mine:
+        raise RuntimeError(f"Không có câu nào của {speaker} để làm giọng mẫu")
+    parts, total = [], 0.0
+    for s in mine:
+        d = min(s.end - s.start, max_len - total)
+        if d < 0.8:
+            break
+        parts.append(np.frombuffer(run(["ffmpeg", "-v", "error", "-ss", f"{s.start:.2f}", "-t", f"{d:.2f}", "-i", src,
+                                        "-vn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "-"]), np.int16))
+        parts.append(np.zeros(int(0.15 * SR), np.int16))
+        total += d + 0.15
+        if total >= max_len - 0.8:
+            break
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(np.concatenate(parts).tobytes())
+    return out
+
+
+def vieneu_tts_pcm(text, voice, lang_name, style="", log=None):
+    """Đọc bằng VieNeu. voice: tên giọng trong app (-> giọng mẫu) hoặc 'clone:<đường dẫn wav mẫu>'."""
+    if lang_name not in ("Vietnamese", "English"):
+        raise RuntimeError(f"VieNeu chỉ đọc tiếng Việt/tiếng Anh, chưa đọc được {lang_name}")
+    m = _vieneu_model(log)
+    ref = voice[len(CLONE) + 1:] if str(voice).startswith(CLONE + ":") else None
+    preset = None if ref else vieneu_preset_for(voice)[0]
+
+    def synth(t):
+        with _vieneu_lock:
+            a = m.infer(t, ref_audio=ref) if ref else m.infer(t, voice=preset)
+        a = np.clip(np.asarray(a, dtype=np.float32), -1, 1)
+        return run(["ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(getattr(m, "sample_rate", 48000)), "-ac", "1",
+                    "-i", "-", "-f", "s16le", "-ar", str(SR), "-ac", "1", "-"], input=a.tobytes())
+    return _speak_pieces(text, synth)
+
+
 
 
 def _edge_one(text, voice, lang_name, style=""):
@@ -308,7 +422,7 @@ def _edge_one(text, voice, lang_name, style=""):
                 break
         except Exception as e:  # noqa
             last = e
-        time.sleep(1.5 * (attempt + 1))
+        time.sleep(0.5 + attempt)
     if not mp3:
         raise RuntimeError(f"Edge TTS không trả về audio ({type(last).__name__ if last else 'rỗng'})")
     return run(["ffmpeg", "-v", "error", "-i", "-", "-f", "s16le", "-ar", str(SR), "-ac", "1", "-"], input=mp3)
@@ -335,8 +449,7 @@ class Seg:
     speaker: str = "S1"
     gender: str = "male"
     emotion: str = ""
-    trans: str = ""          # lời lồng tiếng (có thể đã rút gọn cho vừa thời gian, có tag <sigh>...)
-    full: str = ""           # bản dịch đủ nghĩa trước khi rút gọn - dùng cho phụ đề
+    trans: str = ""          # lời thoại: giọng đọc đúng câu này, phụ đề hiện câu này (bỏ tag <sigh>...)
 
 
 # --------------------------------------------------------------------------- ffmpeg
@@ -477,7 +590,7 @@ class Gemini:
         except Exception:  # noqa
             pass
 
-    def _retry(self, fn, key="default", tries=5):
+    def _retry(self, fn, key="default", tries=5, busy_after=None):
         """Gọi fn có kiểm soát:
         - 429 theo phút: chờ đúng thời gian server báo, giãn cách các request về sau theo rpm đọc được.
         - 429 theo ngày: dừng ngay (QuotaExhausted), không phí công thử lại.
@@ -512,13 +625,17 @@ class Gemini:
                                  + f" -> chờ {wait:.0f}s")
                     continue
                 attempt += 1
+                low = msg.lower()
+                busy = any(k in low for k in ("overloaded", "high demand", "503", "unavailable"))
+                if busy and busy_after and attempt >= busy_after:
+                    raise ModelBusy(msg[:200])
                 net = is_network_error(e)
                 limit = tries + 5 if net else tries      # mạng chập chờn: kiên nhẫn hơn (~4 phút)
                 if attempt >= limit:
                     raise
                 if net:
                     self._reset_client()
-                    wait = min(30.0, 3 * 2 ** (attempt - 1)) + random.uniform(0, 2)
+                    wait = (min(8.0, 2.0 * attempt) if busy else min(30.0, 3 * 2 ** (attempt - 1))) + random.uniform(0, 1.5)
                     self.ctl.log(f"   ! Lỗi kết nối ({type(e).__name__}: {msg[:90]}) -> kết nối lại, "
                                  f"thử lại sau {wait:.0f}s ({attempt}/{limit - 1})")
                 else:
@@ -550,14 +667,15 @@ class Gemini:
                                                temperature=temperature)
         last = None
         tried = []
-        for model in self.text_chain:
+        for mi, model in enumerate(self.text_chain):
+            busy_after = 2 if mi < len(self.text_chain) - 1 else None    # còn model dự phòng -> quá tải thì chuyển sớm
             if time.time() < Gemini._dead.get(model, 0):
                 tried.append(f"{model}: đang tạm ngưng")
                 continue
             try:
                 for k in range(3):
                     r = self._retry(lambda: self.client.models.generate_content(
-                        model=model, contents=parts, config=cfg), key=model)
+                        model=model, contents=parts, config=cfg), key=model, busy_after=busy_after)
                     try:
                         return parse_json(r.text)
                     except ValueError:                      # JSON bị cắt/hỏng -> hỏi lại
@@ -565,6 +683,11 @@ class Gemini:
                 raise RuntimeError(f"{model} liên tục trả JSON lỗi")
             except Cancelled:
                 raise
+            except ModelBusy:
+                Gemini._dead[model] = time.time() + 120
+                tried.append(f"{model}: quá tải")
+                self.ctl.log(f"   ! {model} đang quá tải -> chuyển sang model dự phòng")
+                continue
             except QuotaExhausted as e:
                 Gemini._dead[model] = time.time() + min(e.retry_after or 600, 3600)
                 tried.append(f"{model}: hết hạn mức")
@@ -601,6 +724,8 @@ class Gemini:
         """Trả về PCM 16-bit mono 24 kHz. Thử lần lượt: model chính -> model dự phòng -> giọng Edge."""
         notes = []
         for model in self.tts_chain:
+            if model.lower() == "vieneu":                  # giọng tự nhiên / clone giọng gốc, offline
+                return vieneu_tts_pcm(text, voice, lang_name, emotion, log=self.ctl.log)
             if model.lower() in ("edge", "edge-tts"):      # đặt 'edge' trong ô Model TTS = dùng thẳng giọng Edge miễn phí
                 if not edge_available():
                     raise RuntimeError("Chưa cài edge-tts: chạy  pip install edge-tts")
@@ -803,36 +928,46 @@ def transcribe(gem, src, info, mode, src_lang, workdir, ctl, user_ctx=""):
     n = max(1, math.ceil(info["dur"] / CHUNK))
     sig = video_sig(src)
     pk = hashlib.md5(prompt.encode()).hexdigest()[:8]
-    segs = []
-    for i in range(n):
+    def get_chunk(i):
         ctl.check()
         off = i * CHUNK
-        ctl.progress(0.05 + 0.4 * i / n, f"Gemini đang nghe/đọc đoạn {i + 1}/{n}")
         ctl.log(f"[ASR] đoạn {i + 1}/{n} ({off:.0f}s - {min(off + CHUNK, info['dur']):.0f}s)")
         ck = os.path.join(workdir, f"asr_{sig}_{mode}_{pk}_{i}.json")
         data = cache_load(ck)
         if data is not None:
             ctl.log("   (dùng lại kết quả nghe đã lưu - muốn nghe lại thì xóa file asr_*.json trong thư mục _dub_work)")
-        else:
-            clip = os.path.join(workdir, f"clip_{i}.{'mp3' if mode == 'audio' else 'mp4'}")
-            make_clip(src, mode, off, CHUNK, clip)
-            f = gem.upload(clip)
-            try:
-                part = f
-                if mode == "video":  # lấy mẫu dày hơn 1 fps mặc định để bắt đúng lúc sub hiện/tắt
-                    try:
-                        t = gem.types
-                        part = t.Part(file_data=t.FileData(file_uri=f.uri, mime_type=f.mime_type),
-                                      video_metadata=t.VideoMetadata(fps=5))
-                    except Exception:  # noqa
-                        part = f
-                data = gem.gen_json([part, prompt])
-            finally:
-                gem.delete(f)
-            cache_save(ck, data)
+            return data
+        clip = os.path.join(workdir, f"clip_{i}.{'mp3' if mode == 'audio' else 'mp4'}")
+        make_clip(src, mode, off, CHUNK, clip)
+        f = gem.upload(clip)
+        try:
+            part = f
+            if mode == "video":  # lấy mẫu dày hơn 1 fps mặc định để bắt đúng lúc sub hiện/tắt
+                try:
+                    t = gem.types
+                    part = t.Part(file_data=t.FileData(file_uri=f.uri, mime_type=f.mime_type),
+                                  video_metadata=t.VideoMetadata(fps=5))
+                except Exception:  # noqa
+                    part = f
+            data = gem.gen_json([part, prompt])
+        finally:
+            gem.delete(f)
+        cache_save(ck, data)
+        return data
+
+    results = [None] * n
+    ctl.progress(0.05, f"Gemini đang nghe/đọc {n} đoạn")
+    with ThreadPoolExecutor(max_workers=min(3, n)) as ex:     # video dài: nghe song song tối đa 3 đoạn 8 phút
+        futs = {ex.submit(get_chunk, i): i for i in range(n)}
+        for k, fut in enumerate(as_completed(futs), 1):
+            results[futs[fut]] = fut.result()
+            ctl.progress(0.05 + 0.4 * k / n, f"Gemini đã nghe xong {k}/{n} đoạn")
+    segs = []
+    for i, data in enumerate(results):
+        off = i * CHUNK
         if isinstance(data, dict):
             data = next((v for v in data.values() if isinstance(v, list)), [])
-        for d in data:
+        for d in data or []:
             try:
                 text = str(d.get("text", "")).strip()
                 if not text:
@@ -955,6 +1090,27 @@ def _listify(data):
     return data if isinstance(data, list) else []
 
 
+def _parallel_json(gem, jobs, ctl, temperature, workers=3):
+    """Chạy song song các lượt gọi JSON độc lập [(nhãn, prompt, file cache)] -> kết quả theo đúng thứ tự
+    (lỗi thường trả về dưới dạng Exception; hết hạn mức / bị dừng thì ném ra)."""
+    out = [None] * len(jobs)
+
+    def one(k):
+        ctl.check()
+        _, prompt, ck = jobs[k]
+        try:
+            return _cached_json(gem, prompt, ck, ctl, temperature=temperature)
+        except (Cancelled, QuotaExhausted):
+            raise
+        except Exception as e:  # noqa
+            return e
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(jobs)))) as ex:
+        futs = {ex.submit(one, k): k for k in range(len(jobs))}
+        for fut in as_completed(futs):
+            out[futs[fut]] = fut.result()
+    return out
+
+
 def _cached_json(gem, parts, ck, ctl, temperature=0.2):
     if ck:
         c = cache_load(ck)
@@ -1049,7 +1205,7 @@ def speaker_notes(info):
 
 
 def translate(gem, segs, src_lang, tgt_name, cps, ctl, batch=25, workdir=None,
-              genre="Tự động", user_ctx="", careful=True, max_speed=1.3, expressive=False):
+              genre="Tự động", user_ctx="", careful=True, max_speed=1.3, expressive=False, shorten=False):
     """Dịch 4 bước: (0) phân tích truyện + bảng thuật ngữ -> (1) dịch sát nghĩa có ngữ cảnh ->
     (2) rà soát lại từng câu so với nguyên bản -> (3) chỉ rút gọn những câu thật sự quá dài so với khung thời gian."""
     n = len(segs)
@@ -1169,10 +1325,11 @@ Translate these lines:
     if careful and n:
         review_translation(gem, segs, src_lang, tgt_name, genre_guide, ctx_block, ctl, workdir, who=who)
 
-    # ---- bước 3: rút gọn câu quá dài (chỉ cho lời lồng tiếng; phụ đề giữ bản đủ nghĩa)
-    for s in segs:
-        s.full = s.trans
-    fit_lengths(gem, segs, tgt_name, cps, max_speed, ctx_block, ctl, workdir)
+    # ---- bước 3 (tuỳ chọn): rút gọn câu quá dài. Mặc định TẮT: giữ đủ nghĩa, giọng đọc nhanh hơn để kịp.
+    if shorten:
+        fit_lengths(gem, segs, tgt_name, cps, max_speed, ctx_block, ctl, workdir)
+    else:
+        ctl.log("[Dịch 3/3] giữ nguyên bản dịch đủ nghĩa (không rút gọn) - câu dài sẽ được đọc nhanh hơn cho kịp")
 
     # ---- bước 4: đạo diễn lồng tiếng (cách đọc + tag âm thanh cho Gemini TTS)
     if expressive and n:
@@ -1191,9 +1348,8 @@ def direct_performance(gem, segs, tgt_name, ctx_block, ctl, workdir=None, batch=
     tags = ", ".join(f"<{t}>" for t in DIRECTOR_TAGS)
     styled = tagged = 0
     ctl.log("[Dịch 4/4] đạo diễn lồng tiếng: cảm xúc từng câu + tiếng thở/cười/thở dài")
+    jobs = []
     for b0 in range(0, n, batch):
-        ctl.check()
-        ctl.progress(0.95 + 0.04 * b0 / max(1, n), "Gemini đặt cảm xúc cho lời thoại")
         lo, hi = max(0, b0 - 3), min(n, b0 + batch + 3)
         rows = [{"id": j, "speaker": segs[j].speaker, "source": segs[j].text, "line": segs[j].trans,
                  "emotion_hint": segs[j].emotion, "seconds": round(segs[j].end - segs[j].start, 1),
@@ -1214,13 +1370,13 @@ Rows with "direct": false are context only.
 Return ONLY a JSON array [{{"id": <id>, "style": "...", "speak": "..."}}].
 {json.dumps(rows, ensure_ascii=False)}"""
         ck = os.path.join(workdir, "dir_" + hashlib.md5(prompt.encode()).hexdigest()[:12] + ".json") if workdir else None
-        try:
-            data = _listify(_cached_json(gem, prompt, ck, ctl, temperature=0.3))
-        except (Cancelled, QuotaExhausted):
-            raise
-        except Exception as e:  # noqa
-            ctl.log(f"   ! đạo diễn đoạn {b0 + 1}-{min(n, b0 + batch)} lỗi ({str(e)[:90]}) -> giữ cách đọc gốc")
+        jobs.append((b0, prompt, ck))
+    ctl.progress(0.96, "Gemini đặt cảm xúc cho lời thoại")
+    for (b0, _, _), data in zip(jobs, _parallel_json(gem, jobs, ctl, 0.3)):
+        if isinstance(data, Exception):
+            ctl.log(f"   ! đạo diễn đoạn {b0 + 1}-{min(n, b0 + batch)} lỗi ({str(data)[:90]}) -> giữ cách đọc gốc")
             continue
+        data = _listify(data)
         for d in data:
             try:
                 j = int(d["id"])
@@ -1257,9 +1413,8 @@ def review_translation(gem, segs, src_lang, tgt_name, genre_guide, ctx_block, ct
     """Người rà soát thứ hai: so từng câu dịch với nguyên bản, chỉ trả về những câu CẦN sửa."""
     n = len(segs)
     total_fix = 0
+    jobs = []
     for b0 in range(0, n, batch):
-        ctl.check()
-        ctl.progress(0.80 + 0.12 * b0 / max(1, n), "Gemini rà soát bản dịch")
         lo, hi = max(0, b0 - 3), min(n, b0 + batch + 3)
         rows = [{"id": j, "speaker": segs[j].speaker, "spoken_by": (who or {}).get(segs[j].speaker, ""),
                  "source": segs[j].text, "translation": segs[j].trans,
@@ -1285,16 +1440,14 @@ Keep corrected lines about as short as the original translation.
 Return ONLY a JSON array of corrections [{{"id": <id>, "text": "<corrected translation>", "reason": "<very short, English>"}}];
 return [] if nothing needs fixing.
 {json.dumps(rows, ensure_ascii=False)}"""
-        ck = None
-        if workdir:
-            ck = os.path.join(workdir, "rv_" + hashlib.md5(prompt.encode()).hexdigest()[:12] + ".json")
-        try:
-            data = _listify(_cached_json(gem, prompt, ck, ctl, temperature=0.1))
-        except (Cancelled, QuotaExhausted):
-            raise
-        except Exception as e:  # noqa
-            ctl.log(f"   ! rà soát đoạn {b0 + 1}-{min(n, b0 + batch)} lỗi ({str(e)[:90]}) -> giữ bản dịch gốc")
+        ck = os.path.join(workdir, "rv_" + hashlib.md5(prompt.encode()).hexdigest()[:12] + ".json") if workdir else None
+        jobs.append((b0, prompt, ck))
+    ctl.progress(0.82, "Gemini rà soát bản dịch")
+    for (b0, _, _), data in zip(jobs, _parallel_json(gem, jobs, ctl, 0.1)):
+        if isinstance(data, Exception):
+            ctl.log(f"   ! rà soát đoạn {b0 + 1}-{min(n, b0 + batch)} lỗi ({str(data)[:90]}) -> giữ bản dịch gốc")
             continue
+        data = _listify(data)
         for d in data:
             try:
                 j, t_ = int(d["id"]), str(d["text"]).strip()
@@ -1317,7 +1470,7 @@ def fit_lengths(gem, segs, tgt_name, cps, max_speed, ctx_block, ctl, workdir=Non
     for i, s in enumerate(segs):
         gap = (segs[i + 1].start - s.end) if i + 1 < len(segs) else 1.0
         slot = (s.end - s.start) + min(max(0.0, gap), 0.35)
-        limit = slot * cps * min(max_speed, 1.3) * 0.95
+        limit = slot * cps * max(1.0, max_speed) * 0.95
         if len(s.trans) > limit + 3:
             bad.append({"id": i, "text": s.trans, "max_chars": int(limit), "source": s.text})
     if not bad:
@@ -1384,15 +1537,23 @@ def atempo(x, speed):
 
 
 def fit_to_slot(x, slot, gap_after, max_speed):
-    """Co/giữ câu đọc cho vừa khung thời gian của câu gốc. Trả về (audio, đã_bị_cắt)."""
+    """Co câu đọc cho vừa khung thời gian của câu gốc, KHÔNG đổi chữ. Trả về (audio, đã_bị_cắt).
+    1) đọc nhanh tối đa max_speed trong khung câu (+ tối đa 0.35s khoảng lặng sau);
+    2) vẫn dài -> dùng hết khoảng lặng tới câu sau và cho nhanh thêm tối đa 20%;
+    3) vẫn dài -> cắt đuôi (báo trong nhật ký)."""
     x = trim_silence(x)
     dur = len(x) / SR
-    allow = slot + min(gap_after, 0.35)
+    gap = max(0.0, gap_after)
+    allow = slot + min(gap, 0.35)
+    speed = 1.0
     if dur > allow:
-        speed = min(dur / allow, max_speed)
-        if speed > 1.02:
-            x = atempo(x, speed)
-    hard = int((slot + gap_after + 0.25) * SR)
+        speed = dur / allow
+        if speed > max_speed:
+            wide = slot + gap + 0.2
+            speed = min(max(dur / wide, max_speed), max_speed * 1.2)
+    if speed > 1.02:
+        x = atempo(x, speed)
+    hard = int((slot + gap + 0.25) * SR)
     cut = False
     if len(x) > hard:
         x = x[:hard].copy()
@@ -1475,7 +1636,9 @@ def build_dub(gem, segs, voice_map, tgt_name, total, max_speed, orig_src, orig_v
                 i, x = fut.result()
                 pcm[i] = x
                 ctl.progress(0.05 + 0.6 * k / len(segs), f"Đọc câu {k}/{len(segs)}")
-                ctl.log(f"[TTS] {k}/{len(segs)}  (#{i + 1}) {voice_map[segs[i].speaker]}: {segs[i].trans[:50]}")
+                vn = str(voice_map[segs[i].speaker])
+                vn = "clone " + segs[i].speaker if vn.startswith(CLONE + ":") else vn
+                ctl.log(f"[TTS] {k}/{len(segs)}  (#{i + 1}) {vn}: {segs[i].trans[:50]}")
         except QuotaExhausted as e:
             abort.set()
             for f in futs:
@@ -1504,7 +1667,8 @@ def build_dub(gem, segs, voice_map, tgt_name, total, max_speed, orig_src, orig_v
         gap = (segs[i + 1].start - s.end) if i + 1 < len(segs) else 1.0
         x, cut = fit_to_slot(pcm[i], s.end - s.start, max(0.0, gap), max_speed)
         if cut:
-            ctl.log(f"   ! câu #{i + 1} dài hơn khung thời gian nên bị cắt đuôi - hãy rút gọn bản dịch rồi chạy lại bước 2")
+            ctl.log(f"   ! câu #{i + 1} quá dài, đọc nhanh hết mức vẫn không kịp nên bị cắt đuôi - sửa ngắn câu này "
+                    "hoặc tăng 'Tăng tốc giọng tối đa' rồi chạy lại bước 2")
         a = max(0, int((s.start + offset) * SR))
         seg_f = x.astype(np.float32) / 32768.0
         b = min(len(timeline), a + len(seg_f))
@@ -1563,9 +1727,9 @@ def fit_font(t, size, w):
 CJK_FONT = "Microsoft YaHei" if os.name == "nt" else ("PingFang SC" if sys.platform == "darwin" else "Noto Sans CJK SC")
 
 
-def sub_text(s, full=True):
+def sub_text(s):
     """Chữ phụ đề của 1 câu: bản dịch đủ nghĩa (nếu có) hoặc lời lồng tiếng, luôn bỏ tag <sigh>..."""
-    return strip_tags((s.full if full and s.full else s.trans) or s.text)
+    return strip_tags(s.trans or s.text)
 
 
 def _clean_ass(t):
@@ -1573,7 +1737,7 @@ def _clean_ass(t):
 
 
 def make_ass(segs, W, H, region, font, size_pct, color, out_path, style="box", box_opacity=0.8,
-             bilingual=False, sub_full=True):
+             bilingual=False):
     """style="box": chữ trên nền hộp đen (BorderStyle 3, độ đậm = box_opacity); "outline": chữ viền đen.
     bilingual: giữ nguyên phụ đề cũ trên video (region = vị trí phụ đề cũ), phụ đề dịch đặt ngay PHÍA TRÊN nó."""
     x, y, w, h = region
@@ -1598,7 +1762,7 @@ def make_ass(segs, W, H, region, font, size_pct, color, out_path, style="box", b
         "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text",
     ]
     for s in segs:
-        t = _clean_ass(sub_text(s, sub_full))
+        t = _clean_ass(sub_text(s))
         fs_t = fit_font(t, size, w)
         if bilingual:      # mép dưới phụ đề dịch nằm ngay trên mép trên phụ đề cũ
             bottom = max(fs_t, y - max(4, round(size * 0.25)) - (outline if style == "box" else 0))
@@ -1610,13 +1774,13 @@ def make_ass(segs, W, H, region, font, size_pct, color, out_path, style="box", b
         f.write("\n".join(lines) + "\n")
 
 
-def write_srt(segs, path, sub_full=True):
+def write_srt(segs, path):
     def ts(t):
         ms = int(round(t * 1000))
         return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
     with open(path, "w", encoding="utf-8") as f:
         for i, s in enumerate(segs, 1):
-            t = sub_text(s, sub_full)
+            t = sub_text(s)
             f.write(f"{i}\n{ts(s.start)} --> {ts(s.end)}\n{t}\n\n")
 
 
@@ -1654,7 +1818,7 @@ def render_video(src, out, info, workdir, ctl, *, blur_regions, sub_region, ass_
         cmd += ["-map", "0:a?"]
         if abs(float(orig_vol) - 1.0) > 1e-3:
             cmd += ["-af", f"volume={max(0.0, float(orig_vol)):.3f}"]
-    cmd += ["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p",
+    cmd += ["-c:v", "libx264", "-crf", "20", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-shortest", out]
     ctl.log("[Xuất] ffmpeg đang ghép video...")
     try:
